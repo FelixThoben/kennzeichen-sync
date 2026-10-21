@@ -1,0 +1,22 @@
+# Lokale Datenbank für die Entwicklung.
+# Das Schema wird NICHT hier angelegt, sondern über die Alembic-Migrationen im Ordner backend/.
+name: kennzeichen-sync
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: kennzeichen
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev}
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d kennzeichen"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:
