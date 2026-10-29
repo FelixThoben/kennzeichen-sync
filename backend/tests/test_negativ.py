@@ -315,6 +315,51 @@ def test_N25_tokens_raten(app_db, welt):
     assert app_db.execute("SELECT nutzer_zu_token(%s)", (zufall,)).fetchone()[0] is None
 
 
+# --- Einträge (Migration 0004) -------------------------------------------------
+
+def test_N26_eintrag_im_namen_eines_anderen_anlegen(app_db, welt):
+    als(app_db, welt["Ben"])  # Mitglied von A
+    jetzt = datetime.now(timezone.utc)
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="eigenen Namen"):
+        app_db.execute(
+            """
+            INSERT INTO eintrag (sammlung_id, kennzeichen, erfasst_am, erfasst_von,
+                                 zuletzt_erfasst_am, zuletzt_erfasst_von)
+            VALUES (%s, 'D AB 5', %s, %s, %s, %s)
+            """,
+            (welt["A"], jetzt, welt["Anna"], jetzt, welt["Anna"]),
+        )
+
+
+def test_N27_urheber_eines_eintrags_auf_anderen_aendern(app_db, welt):
+    als(app_db, welt["Ben"])
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="eigenen Namen"):
+        app_db.execute(
+            "UPDATE eintrag SET zuletzt_erfasst_von = %s WHERE sammlung_id = %s",
+            (welt["Dora"], welt["A"]),
+        )
+
+
+def test_N28_kennzeichen_in_unpassende_sammlung(app_db, welt):
+    als(app_db, welt["Anna"])
+
+    with pytest.raises(psycopg.errors.CheckViolation, match="passt nicht"):
+        app_db.execute(
+            "SELECT eintrag_anwenden(%s, 'K CD 1', 'erfassen', now())", (welt["A"],)
+        )
+
+
+def test_N29_eintrag_in_fremder_sammlung_ueber_die_funktion(app_db, welt):
+    als(app_db, welt["Clara"])
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match=RLS_VERLETZT):
+        app_db.execute(
+            "SELECT eintrag_anwenden(%s, 'D AB 7', 'erfassen', now())", (welt["A"],)
+        )
+
+
 # --- Grenzen (dokumentieren, was die Datenbank NICHT verhindert) ---------------
 # Diese Tests bestehen, wenn der Angriff GELINGT. Sie halten fest, wo der Schutz
 # außerhalb der Datenbank liegen muss (Kapitel 6.3).
@@ -341,3 +386,20 @@ def test_G02_grenze_bekannte_sammlungs_id_ist_bestaetigbar(app_db, welt):
             "INSERT INTO sammlung (id, kriterium, bezeichnung, erstellt_von) VALUES (%s, 'XY', 'x', %s)",
             (welt["A"], welt["Clara"]),
         )
+
+
+def test_G03_grenze_frueherer_zeitpunkt_ist_behauptbar(app_db, db, welt):
+    """Der Erfassungszeitpunkt kommt vom Gerät. Wer einen früheren Zeitpunkt
+    angibt, wird zum ersten Erfasser eines bestehenden Eintrags. Die Datenbank
+    verhindert nur Zeitpunkte aus der Zukunft; der Rest beruht auf der Gerätezeit
+    (Entscheidung 15.10., Grenze für Kapitel 6.3)."""
+    als(app_db, welt["Ben"])
+    app_db.execute(
+        "SELECT eintrag_anwenden(%s, 'D AB 1234', 'erfassen', '2000-01-01')", (welt["A"],)
+    )
+    app_db.commit()
+
+    erster = db.execute(
+        "SELECT erfasst_von::text FROM eintrag WHERE sammlung_id = %s", (welt["A"],)
+    ).fetchone()[0]
+    assert erster == welt["Ben"]
