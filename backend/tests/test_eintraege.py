@@ -180,6 +180,14 @@ def test_kennzeichen_muss_normalisiert_sein(op):
         op("Anna", "erfassen", 0, kennzeichen="d ab 1234")
 
 
+def test_kennzeichen_hoechstens_8_zeichen(op, zustand):
+    op("Anna", "erfassen", 0, kennzeichen="ABC AB 12E")  # 8 Zeichen einschließlich E: erlaubt
+    assert zustand("ABC AB 12E") is not None
+
+    with pytest.raises(psycopg.errors.CheckViolation):
+        op("Anna", "erfassen", 0, kennzeichen="ABC AB 123E")  # 9 Zeichen
+
+
 def test_fehlermeldung_nennt_kein_kennzeichen(op):
     # NFA-06: keine Kennzeichen in Fehlermeldungen
     with pytest.raises(psycopg.errors.CheckViolation) as fehler:

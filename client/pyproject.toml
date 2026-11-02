@@ -1,0 +1,23 @@
+[project]
+name = "kennzeichen-client"
+version = "0.1.0"
+description = "Client des Prototyps: lokale Datenhaltung und Synchronisation (reines Python, iOS-tauglich)"
+authors = [
+    { name = "Felix Thoben", email = "83089511+FelixThoben@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+# Bewusst keine Abhängigkeiten mit kompiliertem Code (z. B. pydantic):
+# Das Paket muss auch in der iOS-App (BeeWare) laufen. Siehe notizen.md, 29.10.
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=9.1.1"]
+
+# Anders als das Backend ist der Client ein installierbares Paket:
+# Die App bindet ihn später wie eine normale Abhängigkeit ein.
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
