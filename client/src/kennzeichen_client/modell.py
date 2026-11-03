@@ -44,3 +44,20 @@ class Eintrag:
         if self.geloescht_am is None or self.erfasst_am > self.geloescht_am:
             return self.erfasst_am, self.erfasst_von
         return self.zuletzt_erfasst_am, self.zuletzt_erfasst_von
+
+
+@dataclass(frozen=True)
+class Operation:
+    """Eine Zeile im Änderungsprotokoll: eine lokale Aktion, die noch zum Server muss.
+
+    art ist "sammlung_anlegen", "erfassen" oder "loeschen". Je nach Art sind
+    kennzeichen bzw. kriterium und bezeichnung gesetzt.
+    """
+
+    op_id: str
+    art: str
+    sammlung_id: str
+    zeitpunkt: datetime
+    kennzeichen: str | None = None
+    kriterium: str | None = None
+    bezeichnung: str | None = None
