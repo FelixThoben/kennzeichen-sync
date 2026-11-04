@@ -53,16 +53,22 @@ def testdatenbank():
 
 @pytest.fixture(autouse=True)
 def leere_tabellen(testdatenbank):
-    """Vor jedem Test: alle Tabellen leeren, damit Tests sich nicht beeinflussen."""
+    """Vor jedem Test: alle Tabellen leeren, damit Tests sich nicht beeinflussen.
+
+    Ausnahmen: alembic_version (Stand der Migrationen) und loeschgrenze (genau
+    eine Zeile, die nur zurückgesetzt wird).
+    """
     with psycopg.connect(TEST_URL, autocommit=True) as conn:
         tabellen = conn.execute(
             """
             SELECT string_agg(format('%I', tablename), ', ')
             FROM pg_tables
-            WHERE schemaname = 'public' AND tablename <> 'alembic_version'
+            WHERE schemaname = 'public'
+              AND tablename NOT IN ('alembic_version', 'loeschgrenze')
             """
         ).fetchone()[0]
         conn.execute(f"TRUNCATE {tabellen} CASCADE")
+        conn.execute("UPDATE loeschgrenze SET grenze = NULL")
 
 
 @pytest.fixture(scope="session")

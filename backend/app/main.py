@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 
 from app.db import pool, transaktion
-from app.routen import nutzer, sammlungen
+from app.routen import nutzer, sammlungen, sync
 from app.sammlungen import (
     ErstellerKannNichtAustreten,
     IdBereitsVergeben,
@@ -28,6 +28,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="kennzeichen-sync", lifespan=lifespan)
 app.include_router(nutzer.router)
 app.include_router(sammlungen.router)
+app.include_router(sync.router)
 
 
 # --- Übersetzung der Fachfehler in HTTP-Antworten ------------------------------
