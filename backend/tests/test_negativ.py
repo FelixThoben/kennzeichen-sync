@@ -50,19 +50,18 @@ def welt(client, registriere, db):
         einladen("Anna", a, wen)
     client.delete(f"/sammlungen/{a}/mitglieder/{n['Emil']['id']}", headers=n["Emil"]["header"])
 
-    # Einträge gibt es in der API noch nicht (Woche 6) -> direkt als postgres anlegen.
+    # Einträge direkt als postgres anlegen: Eintrag und eine Erfassung.
     jetzt = datetime.now(timezone.utc)
+    erfassungen = {}
     for sammlung_id, wer, kennzeichen in [(a, "Anna", "D AB 1234"), (c, "Clara", "K CD 99")]:
+        erfassungen[wer] = str(uuid.uuid4())
+        db.execute("INSERT INTO eintrag (sammlung_id, kennzeichen) VALUES (%s, %s)", (sammlung_id, kennzeichen))
         db.execute(
-            """
-            INSERT INTO eintrag (sammlung_id, kennzeichen, erfasst_am, erfasst_von,
-                                 zuletzt_erfasst_am, zuletzt_erfasst_von)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            """,
-            (sammlung_id, kennzeichen, jetzt, n[wer]["id"], jetzt, n[wer]["id"]),
+            "INSERT INTO erfassung (id, sammlung_id, kennzeichen, erfasst_am, erfasst_von) VALUES (%s, %s, %s, %s, %s)",
+            (erfassungen[wer], sammlung_id, kennzeichen, jetzt, n[wer]["id"]),
         )
 
-    return {"A": a, "C": c, **{name: n[name]["id"] for name in n}}
+    return {"A": a, "C": c, "erfassung_A": erfassungen["Anna"], **{name: n[name]["id"] for name in n}}
 
 
 def als(conn, nutzer_id):
@@ -87,8 +86,9 @@ def test_N02_fremde_eintraege_lesen(app_db, welt):
     als(app_db, welt["Clara"])
 
     kennzeichen = app_db.execute("SELECT kennzeichen FROM eintrag").fetchall()
+    erfasst = app_db.execute("SELECT kennzeichen FROM erfassung").fetchall()
 
-    assert kennzeichen == [("K CD 99",)]
+    assert kennzeichen == erfasst == [("K CD 99",)]
 
 
 def test_N03_fremde_mitgliedschaften_lesen(app_db, welt):
@@ -114,7 +114,7 @@ def test_N05_mitglieder_sehen_namen_nur_aus_gemeinsamen_sammlungen(app_db, welt)
 
 
 def test_N06_ohne_nutzerkontext_ist_nichts_sichtbar(app_db, welt):
-    for tabelle in ["nutzer", "sammlung", "mitgliedschaft", "eintrag"]:
+    for tabelle in ["nutzer", "sammlung", "mitgliedschaft", "eintrag", "erfassung"]:
         assert anzahl(app_db, f"SELECT count(*) FROM {tabelle}") == 0, tabelle
 
 
@@ -130,6 +130,7 @@ def test_N08_ausgetretenes_mitglied_liest_weiter(app_db, welt):
 
     assert anzahl(app_db, "SELECT count(*) FROM sammlung WHERE id = %s", welt["A"]) == 0
     assert anzahl(app_db, "SELECT count(*) FROM eintrag WHERE sammlung_id = %s", welt["A"]) == 0
+    assert anzahl(app_db, "SELECT count(*) FROM erfassung WHERE sammlung_id = %s", welt["A"]) == 0
 
 
 # --- Schreiben -----------------------------------------------------------------
@@ -160,12 +161,9 @@ def test_N11_eintrag_in_fremde_sammlung_schreiben(app_db, welt):
 
     with pytest.raises(psycopg.errors.InsufficientPrivilege, match=RLS_VERLETZT):
         app_db.execute(
-            """
-            INSERT INTO eintrag (sammlung_id, kennzeichen, erfasst_am, erfasst_von,
-                                 zuletzt_erfasst_am, zuletzt_erfasst_von)
-            VALUES (%s, 'K AB 1', %s, %s, %s, %s)
-            """,
-            (welt["A"], jetzt, welt["Clara"], jetzt, welt["Clara"]),
+            "INSERT INTO erfassung (id, sammlung_id, kennzeichen, erfasst_am, erfasst_von) "
+            "VALUES (gen_random_uuid(), %s, 'D AB 1234', %s, %s)",
+            (welt["A"], jetzt, welt["Clara"]),
         )
 
 
@@ -193,12 +191,12 @@ def test_N14_fremde_eintraege_als_geloescht_markieren(app_db, db, welt):
     als(app_db, welt["Clara"])
 
     geaendert = app_db.execute(
-        "UPDATE eintrag SET geloescht_am = now() WHERE sammlung_id = %s", (welt["A"],)
+        "UPDATE erfassung SET entfernt_am = now() WHERE sammlung_id = %s", (welt["A"],)
     ).rowcount
     app_db.commit()
 
     assert geaendert == 0
-    assert anzahl(db, "SELECT count(*) FROM eintrag WHERE geloescht_am IS NOT NULL") == 0
+    assert anzahl(db, "SELECT count(*) FROM erfassung WHERE entfernt_am IS NOT NULL") == 0
 
 
 def test_N15_eigenen_eintrag_in_fremde_sammlung_verschieben(app_db, welt):
@@ -243,10 +241,11 @@ def test_N17_ersteller_tritt_aus(app_db, db, welt):
         "UPDATE sammlung SET erstellt_von = app_nutzer()",        # sich zum Ersteller machen
         "UPDATE mitgliedschaft SET sammlung_id = sammlung_id",     # Mitgliedschaft umhängen
         "DELETE FROM eintrag",                                     # physisch löschen
+        "DELETE FROM erfassung",                                   # physisch löschen
         "INSERT INTO zugang (token_hash, nutzer_id) VALUES ('x', app_nutzer())",
     ],
     ids=["nutzer_anlegen", "ersteller_aendern", "mitgliedschaft_aendern",
-         "eintrag_physisch_loeschen", "token_anlegen"],
+         "eintrag_physisch_loeschen", "erfassung_physisch_loeschen", "token_anlegen"],
 )
 def test_N18_aktionen_ohne_tabellenrecht(app_db, welt, sql):
     als(app_db, welt["Clara"])
@@ -315,30 +314,27 @@ def test_N25_tokens_raten(app_db, welt):
     assert app_db.execute("SELECT nutzer_zu_token(%s)", (zufall,)).fetchone()[0] is None
 
 
-# --- Einträge (Migration 0004) -------------------------------------------------
+# --- Einträge und Erfassungen (Migrationen 0004 und 0007) ------------------------
 
-def test_N26_eintrag_im_namen_eines_anderen_anlegen(app_db, welt):
+def test_N26_erfassung_im_namen_eines_anderen_anlegen(app_db, welt):
     als(app_db, welt["Ben"])  # Mitglied von A
     jetzt = datetime.now(timezone.utc)
 
     with pytest.raises(psycopg.errors.InsufficientPrivilege, match="eigenen Namen"):
         app_db.execute(
-            """
-            INSERT INTO eintrag (sammlung_id, kennzeichen, erfasst_am, erfasst_von,
-                                 zuletzt_erfasst_am, zuletzt_erfasst_von)
-            VALUES (%s, 'D AB 5', %s, %s, %s, %s)
-            """,
-            (welt["A"], jetzt, welt["Anna"], jetzt, welt["Anna"]),
+            "INSERT INTO erfassung (id, sammlung_id, kennzeichen, erfasst_am, erfasst_von) "
+            "VALUES (gen_random_uuid(), %s, 'D AB 1234', %s, %s)",
+            (welt["A"], jetzt, welt["Anna"]),
         )
 
 
-def test_N27_urheber_eines_eintrags_auf_anderen_aendern(app_db, welt):
+def test_N27_urheber_einer_erfassung_aendern(app_db, welt):
     als(app_db, welt["Ben"])
 
-    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="eigenen Namen"):
+    with pytest.raises(psycopg.errors.CheckViolation, match="nur entfernt"):
         app_db.execute(
-            "UPDATE eintrag SET zuletzt_erfasst_von = %s WHERE sammlung_id = %s",
-            (welt["Dora"], welt["A"]),
+            "UPDATE erfassung SET erfasst_von = %s WHERE sammlung_id = %s",
+            (welt["Ben"], welt["A"]),
         )
 
 
@@ -347,16 +343,50 @@ def test_N28_kennzeichen_in_unpassende_sammlung(app_db, welt):
 
     with pytest.raises(psycopg.errors.CheckViolation, match="passt nicht"):
         app_db.execute(
-            "SELECT eintrag_anwenden(%s, 'K CD 1', 'erfassen', now())", (welt["A"],)
+            "SELECT erfassung_hinzufuegen(gen_random_uuid(), %s, 'K CD 1', now())", (welt["A"],)
         )
 
 
-def test_N29_eintrag_in_fremder_sammlung_ueber_die_funktion(app_db, welt):
+def test_N29_erfassung_in_fremder_sammlung_ueber_die_funktion(app_db, welt):
     als(app_db, welt["Clara"])
 
     with pytest.raises(psycopg.errors.InsufficientPrivilege, match=RLS_VERLETZT):
         app_db.execute(
-            "SELECT eintrag_anwenden(%s, 'D AB 7', 'erfassen', now())", (welt["A"],)
+            "SELECT erfassung_hinzufuegen(gen_random_uuid(), %s, 'D AB 7', now())", (welt["A"],)
+        )
+
+
+def test_N30_fremde_erfassung_ueber_die_funktion_entfernen(app_db, db, welt):
+    als(app_db, welt["Clara"])
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="Kein Zugriff"):
+        app_db.execute(
+            "SELECT erfassungen_entfernen(%s, 'D AB 1234', ARRAY[%s]::uuid[])",
+            (welt["A"], welt["erfassung_A"]),
+        )
+    assert anzahl(db, "SELECT count(*) FROM erfassung WHERE entfernt_am IS NOT NULL") == 0
+
+
+def test_N31_entfernte_erfassung_wiederherstellen(app_db, db, welt):
+    als(app_db, welt["Ben"])
+    app_db.execute(
+        "SELECT erfassungen_entfernen(%s, 'D AB 1234', ARRAY[%s]::uuid[])", (welt["A"], welt["erfassung_A"])
+    )
+    app_db.execute("UPDATE erfassung SET entfernt_am = NULL WHERE sammlung_id = %s", (welt["A"],))
+    app_db.commit()
+
+    assert anzahl(db, "SELECT count(*) FROM erfassung WHERE entfernt_am IS NULL AND sammlung_id = %s",
+                  welt["A"]) == 0
+
+
+def test_N32_fremde_kennung_wiederverwenden(app_db, db, welt):
+    """Wer die Kennung einer fremden Erfassung kennt, kann sie nicht für eine
+    eigene Erfassung benutzen und so die fremde unterdrücken."""
+    als(app_db, welt["Clara"])
+
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        app_db.execute(
+            "SELECT erfassung_hinzufuegen(%s, %s, 'K CD 1', now())", (welt["erfassung_A"], welt["C"])
         )
 
 
@@ -390,16 +420,17 @@ def test_G02_grenze_bekannte_sammlungs_id_ist_bestaetigbar(app_db, welt):
 
 def test_G03_grenze_frueherer_zeitpunkt_ist_behauptbar(app_db, db, welt):
     """Der Erfassungszeitpunkt kommt vom Gerät. Wer einen früheren Zeitpunkt
-    angibt, wird zum ersten Erfasser eines bestehenden Eintrags. Die Datenbank
-    verhindert nur Zeitpunkte aus der Zukunft; der Rest beruht auf der Gerätezeit
-    (Entscheidung 15.10., Grenze für Kapitel 6.3)."""
+    angibt, wird als erster Erfasser angezeigt. Die Datenbank verhindert nur
+    Zeitpunkte aus der Zukunft (Grenze für Kapitel 6.3). Ob ein Eintrag sichtbar
+    ist, hängt seit Migration 0007 aber nicht mehr vom Zeitpunkt ab."""
     als(app_db, welt["Ben"])
     app_db.execute(
-        "SELECT eintrag_anwenden(%s, 'D AB 1234', 'erfassen', '2000-01-01')", (welt["A"],)
+        "SELECT erfassung_hinzufuegen(gen_random_uuid(), %s, 'D AB 1234', '2000-01-01')", (welt["A"],)
     )
     app_db.commit()
 
     erster = db.execute(
-        "SELECT erfasst_von::text FROM eintrag WHERE sammlung_id = %s", (welt["A"],)
+        "SELECT erfasst_von::text FROM erfassung WHERE sammlung_id = %s ORDER BY erfasst_am LIMIT 1",
+        (welt["A"],),
     ).fetchone()[0]
     assert erster == welt["Ben"]

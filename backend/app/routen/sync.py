@@ -24,6 +24,7 @@ class Operation(BaseModel):
     kennzeichen: str | None = None
     kriterium: str | None = None
     bezeichnung: str | None = None
+    erfassungen: list[UUID] | None = Field(default=None, max_length=1000)  # nur bei loeschen
 
 
 class PushAnfrage(BaseModel):

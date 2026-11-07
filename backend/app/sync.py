@@ -2,6 +2,9 @@
 
 Push: Das Gerät schickt seine Operationen; jede wird einzeln angenommen oder
       abgelehnt. Doppelt geschickte Operationen ändern nichts.
+      - erfassen: Die op_id ist zugleich die Kennung der Erfassung. Je Nutzer
+        und Eintrag gilt höchstens eine Erfassung.
+      - loeschen: nennt die Kennungen der Erfassungen, die das Gerät kannte.
 Pull: Das Gerät bekommt seine Sammlungen und die geänderten Einträge seit
       seinem letzten Stand. Welche Sammlungen das sind, entscheidet RLS.
 """
@@ -33,6 +36,7 @@ class OperationIn:
     kennzeichen: str | None = None
     kriterium: str | None = None
     bezeichnung: str | None = None
+    erfassungen: list[UUID] | None = None  # nur bei loeschen
 
 
 class ZuAlt(Exception):
@@ -57,13 +61,18 @@ def _eine_operation(conn: psycopg.Connection, nutzer_id: UUID, op: OperationIn, 
         sammlung_anlegen(conn, nutzer_id, op.sammlung_id, op.kriterium, op.bezeichnung)
         return
 
-    if grenze is not None and op.zeitpunkt < grenze:
-        # Ob der Eintrag inzwischen gelöscht wurde, lässt sich nicht mehr feststellen.
-        raise ZuAlt()
     if op.art == "erfassen":
-        eintraege.erfassen(conn, op.sammlung_id, op.kennzeichen, op.zeitpunkt)
+        if grenze is not None and op.zeitpunkt < grenze:
+            # Wurde diese Erfassung schon entfernt und aufgeräumt, ließe sie sich
+            # beim erneuten Senden nicht mehr als entfernt erkennen.
+            raise ZuAlt()
+        eintraege.erfassen(conn, UUID(op.op_id), op.sammlung_id, op.kennzeichen, op.zeitpunkt)
     elif op.art == "loeschen":
-        eintraege.loeschen(conn, op.sammlung_id, op.kennzeichen, op.zeitpunkt)
+        # Auch eine alte Löschung ist unschädlich: Sie entfernt nur die genannten
+        # Erfassungen, sofern es sie noch gibt.
+        if op.kennzeichen is None or op.erfassungen is None:
+            raise ValueError("Kennzeichen und Erfassungen fehlen")
+        eintraege.entfernen(conn, op.sammlung_id, op.kennzeichen, op.erfassungen)
     else:
         raise ValueError("Unbekannte Art")
 
@@ -82,6 +91,13 @@ def push(conn: psycopg.Connection, nutzer_id: UUID, operationen: list[OperationI
                 _eine_operation(conn, nutzer_id, op, grenze)
         except ZuAlt:
             ergebnisse.append(Ergebnis(op.op_id, "abgelehnt", "zu_alt"))
+        except psycopg.errors.UniqueViolation as fehler:
+            if fehler.diag.constraint_name == "erfassung_einmal_je_nutzer":
+                # Der Nutzer hat das Kennzeichen hier schon erfasst, etwa auf einem
+                # zweiten Gerät. Das Gerät verwirft seine lokale Erfassung.
+                ergebnisse.append(Ergebnis(op.op_id, "abgelehnt", "schon_erfasst"))
+            else:
+                ergebnisse.append(Ergebnis(op.op_id, "abgelehnt", "id_vergeben"))
         except IdBereitsVergeben:
             ergebnisse.append(Ergebnis(op.op_id, "abgelehnt", "id_vergeben"))
         except psycopg.errors.InsufficientPrivilege:
@@ -119,15 +135,17 @@ def pull(
     grenze = loeschgrenze(conn)
     vollstaendig = seit is None or (grenze is not None and seit < grenze)
 
+    # Geliefert werden die Einträge mit ALLEN Erfassungen, auch den entfernten:
+    # Nur so erfährt ein Gerät, dass eine ihm bekannte Erfassung entfernt wurde.
     zeilen = conn.execute(
-        """
-        SELECT sammlung_id, kennzeichen, erfasst_am, erfasst_von,
-               zuletzt_erfasst_am, zuletzt_erfasst_von, geloescht_am, geaendert_am
-        FROM eintrag
+        f"""
+        SELECT {eintraege.SPALTEN}
+        FROM eintrag e JOIN erfassung f
+             ON f.sammlung_id = e.sammlung_id AND f.kennzeichen = e.kennzeichen
         WHERE %(alles)s
-           OR geaendert_am > %(ab)s
-           OR NOT (sammlung_id = ANY (%(bekannte)s::uuid[]))
-        ORDER BY sammlung_id, kennzeichen
+           OR e.geaendert_am > %(ab)s
+           OR NOT (e.sammlung_id = ANY (%(bekannte)s::uuid[]))
+        ORDER BY e.sammlung_id, e.kennzeichen, f.erfasst_am, f.id
         """,
         {
             "alles": vollstaendig,
@@ -135,11 +153,9 @@ def pull(
             "bekannte": bekannte,
         },
     ).fetchall()
-    felder = ["sammlung_id", "kennzeichen", "erfasst_am", "erfasst_von",
-              "zuletzt_erfasst_am", "zuletzt_erfasst_von", "geloescht_am", "geaendert_am"]
     return PullErgebnis(
         stand=stand,
         vollstaendig=vollstaendig,
         sammlungen=eigene_sammlungen(conn, nutzer_id),
-        eintraege=[Eintrag(**dict(zip(felder, z))) for z in zeilen],
+        eintraege=eintraege.gruppieren(zeilen),
     )

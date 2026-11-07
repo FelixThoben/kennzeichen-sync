@@ -69,7 +69,7 @@ def kennzeichen(pull_antwort):
 def ohne_trigger(db, sql, parameter=()):
     """Schreibt als postgres an den Triggern vorbei.
 
-    Der Wächter (Migration 0004) setzt geaendert_am bei jeder Änderung auf
+    Der Wächter (Migration 0007) setzt geaendert_am bei jeder Änderung auf
     "jetzt". Um "alte" Einträge zu simulieren, muss ein Test ihn kurz umgehen.
     session_replication_role = replica schaltet Trigger für diese Verbindung ab
     (nur für Superuser erlaubt, also nicht für app_user).
@@ -95,15 +95,15 @@ def test_push_sammlung_anlegen_und_darin_erfassen(push, client, anna):
 
 
 def test_push_doppelt_gesendet_aendert_nichts(push, anna, annas_sammlung, db):
-    vorher = db.execute("SELECT kennzeichen, geaendert_am FROM eintrag ORDER BY 1").fetchall()
-    ops = [op("erfassen", annas_sammlung, kennzeichen="D AB 1", zeitpunkt=vor(minutes=1))]
+    ops = [op("erfassen", annas_sammlung, kennzeichen="D AB 3", zeitpunkt=vor(minutes=1))]
 
     push(anna, *ops)
+    vorher = db.execute("SELECT kennzeichen, geaendert_am FROM eintrag ORDER BY 1").fetchall()
     zweites_mal = push(anna, *ops)  # z. B. weil die erste Antwort verloren ging
 
     assert all(status == "angenommen" for status, _ in zweites_mal.values())
-    nachher = db.execute("SELECT kennzeichen, geaendert_am FROM eintrag ORDER BY 1").fetchall()
-    assert len(nachher) == len(vorher) == 2
+    assert db.execute("SELECT kennzeichen, geaendert_am FROM eintrag ORDER BY 1").fetchall() == vorher
+    assert db.execute("SELECT count(*) FROM erfassung").fetchone()[0] == 3  # 2 aus der Fixture + 1
 
 
 def test_push_abgelehnte_operation_reisst_andere_nicht_mit(push, anna, ben, annas_sammlung, db):
@@ -121,6 +121,62 @@ def test_push_abgelehnte_operation_reisst_andere_nicht_mit(push, anna, ben, anna
     assert ergebnis[gut["op_id"]] == ("angenommen", None)
     assert db.execute("SELECT count(*) FROM eintrag WHERE kennzeichen = 'D AB 3'").fetchone()[0] == 1
     assert db.execute("SELECT count(*) FROM eintrag WHERE kennzeichen = 'D AB 7'").fetchone()[0] == 0
+
+
+def test_push_loeschen_entfernt_nur_bekannte_erfassungen(client, push, pull, registriere, anna, ben, annas_sammlung):
+    clara = registriere("Clara")
+    for wer in (ben, clara):
+        client.post(f"/sammlungen/{annas_sammlung}/mitglieder", json={"nutzer_id": wer["id"]}, headers=anna["header"])
+    bekannt = [e["id"] for e in pull(ben)["eintraege"][0]["erfassungen"]]  # Ben sieht "D AB 1"
+    neu = op("erfassen", annas_sammlung, kennzeichen="D AB 1")             # Clara sieht das Auto auch
+    push(clara, neu)
+
+    loeschen = op("loeschen", annas_sammlung, kennzeichen="D AB 1", erfassungen=bekannt)
+    assert push(ben, loeschen)[loeschen["op_id"]] == ("angenommen", None)
+
+    eintrag = next(e for e in pull(anna)["eintraege"] if e["kennzeichen"] == "D AB 1")
+    gueltig = [e["id"] for e in eintrag["erfassungen"] if not e["entfernt"]]
+    assert gueltig == [neu["op_id"]]  # Claras Erfassung kannte Ben nicht
+
+
+def test_push_derselbe_nutzer_zweimal(push, anna, annas_sammlung):
+    """Anna erfasst "D AB 1" offline auf einem zweiten Gerät noch einmal."""
+    zweites_geraet = op("erfassen", annas_sammlung, kennzeichen="D AB 1")
+
+    assert push(anna, zweites_geraet)[zweites_geraet["op_id"]] == ("abgelehnt", "schon_erfasst")
+
+
+def test_push_loeschen_haengt_nicht_von_der_uhr_ab(client, push, pull, anna, ben, annas_sammlung):
+    """Der Fall aus dem Feedback: Bens Uhr geht nach. Seine Löschung trägt einen
+    Zeitpunkt VOR der Erfassung, entfernt sie aber trotzdem."""
+    client.post(f"/sammlungen/{annas_sammlung}/mitglieder", json={"nutzer_id": ben["id"]}, headers=anna["header"])
+    eintrag = pull(ben)["eintraege"][0]
+    ids = [e["id"] for e in eintrag["erfassungen"]]
+    loeschen = op("loeschen", annas_sammlung, zeitpunkt=vor(days=1),
+                  kennzeichen=eintrag["kennzeichen"], erfassungen=ids)
+
+    push(ben, loeschen)
+
+    eintrag = next(e for e in pull(anna)["eintraege"] if e["kennzeichen"] == eintrag["kennzeichen"])
+    assert all(e["entfernt"] for e in eintrag["erfassungen"])
+
+
+def test_push_loeschen_in_fremder_sammlung(push, pull, anna, ben, annas_sammlung):
+    ids = [e["id"] for e in pull(anna)["eintraege"][0]["erfassungen"]]
+    loeschen = op("loeschen", annas_sammlung, kennzeichen="D AB 1", erfassungen=ids)
+
+    assert push(ben, loeschen)[loeschen["op_id"]] == ("abgelehnt", "kein_zugriff")
+
+
+def test_push_ungueltige_operationen(push, anna, annas_sammlung):
+    ohne_ids = op("loeschen", annas_sammlung, kennzeichen="D AB 1")
+    keine_uuid = op("erfassen", annas_sammlung, kennzeichen="D AB 3")
+    keine_uuid["op_id"] = "erfassung-1"
+
+    ergebnis = push(anna, ohne_ids, keine_uuid)
+
+    assert ergebnis[ohne_ids["op_id"]] == ("abgelehnt", "ungueltig")
+    assert ergebnis["erfassung-1"] == ("abgelehnt", "ungueltig")
 
 
 def test_push_fremde_sammlungs_id(push, ben, annas_sammlung):
@@ -211,6 +267,20 @@ def test_entfernte_sammlung_fehlt_im_pull(client, pull, anna, ben, annas_sammlun
     assert antwort["eintraege"] == []
 
 
+def test_pull_liefert_entfernte_erfassungen_mit(push, pull, anna, annas_sammlung, db):
+    """Nur so erfährt ein anderes Gerät, dass eine ihm bekannte Erfassung entfernt wurde."""
+    ohne_trigger(db, "UPDATE eintrag SET geaendert_am = now() - interval '1 hour'")
+    stand = vor(minutes=30)
+    eintrag = pull(anna)["eintraege"][0]
+    ids = [e["id"] for e in eintrag["erfassungen"]]
+    push(anna, op("loeschen", annas_sammlung, kennzeichen=eintrag["kennzeichen"], erfassungen=ids))
+
+    geliefert = pull(anna, stand, [annas_sammlung])["eintraege"]
+
+    assert [e["kennzeichen"] for e in geliefert] == [eintrag["kennzeichen"]]
+    assert geliefert[0]["erfassungen"][0]["entfernt"] is True
+
+
 def test_stand_ist_serverzeit(pull, anna):
     vorher = datetime.now(timezone.utc)
     stand = datetime.fromisoformat(pull(anna)["stand"])
@@ -220,28 +290,33 @@ def test_stand_ist_serverzeit(pull, anna):
 
 # --- Löschgrenze (4.3.3) -------------------------------------------------------
 
-def eintrag_setzen(db, sammlung_id, kz, erfasst, geloescht, nutzer_id):
+def erfassung_setzen(db, sammlung_id, kz, nutzer_id, entfernt=None):
+    """Legt eine Erfassung an, auf Wunsch als vor einiger Zeit entfernt."""
+    db.execute("INSERT INTO eintrag (sammlung_id, kennzeichen) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+               (sammlung_id, kz))
     db.execute(
-        """
-        INSERT INTO eintrag (sammlung_id, kennzeichen, erfasst_am, erfasst_von,
-                             zuletzt_erfasst_am, zuletzt_erfasst_von, geloescht_am)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """,
-        (sammlung_id, kz, erfasst, nutzer_id, erfasst, nutzer_id, geloescht),
+        "INSERT INTO erfassung (id, sammlung_id, kennzeichen, erfasst_am, erfasst_von) VALUES (%s, %s, %s, %s, %s)",
+        (uuid.uuid4(), sammlung_id, kz, vor(days=50), nutzer_id),
     )
+    if entfernt is not None:
+        # Der Wächter setzt entfernt_am auf "jetzt"; für einen alten Zeitpunkt an ihm vorbei.
+        ohne_trigger(db, "UPDATE erfassung SET entfernt_am = %s WHERE kennzeichen = %s AND entfernt_am IS NULL",
+                     (entfernt, kz))
 
 
 def test_aufraeumen_entfernt_nur_alte_loeschmarker(anna, annas_sammlung, db):
     s, a = annas_sammlung, anna["id"]
-    eintrag_setzen(db, s, "D AB 10", vor(days=41), vor(days=40), a)  # alt gelöscht -> weg
-    eintrag_setzen(db, s, "D AB 11", vor(days=11), vor(days=10), a)  # jung gelöscht -> bleibt
-    eintrag_setzen(db, s, "D AB 12", vor(days=39), vor(days=40), a)  # danach neu erfasst -> bleibt
+    erfassung_setzen(db, s, "D AB 10", a, entfernt=vor(days=40))  # alt entfernt -> weg
+    erfassung_setzen(db, s, "D AB 11", a, entfernt=vor(days=10))  # jung entfernt -> bleibt
+    erfassung_setzen(db, s, "D AB 12", a, entfernt=vor(days=40))  # alt entfernt ...
+    erfassung_setzen(db, s, "D AB 12", a)                         # ... aber neu erfasst -> Eintrag bleibt
 
     entfernt = db.execute("SELECT loeschmarker_aufraeumen()").fetchone()[0]
 
-    assert entfernt == 1
+    assert entfernt == 2  # die beiden alten Erfassungen
     rest = {z[0] for z in db.execute("SELECT kennzeichen FROM eintrag")}
     assert "D AB 10" not in rest and {"D AB 11", "D AB 12"} <= rest
+    assert db.execute("SELECT count(*) FROM erfassung WHERE kennzeichen = 'D AB 12'").fetchone()[0] == 1
     grenze = db.execute("SELECT grenze FROM loeschgrenze").fetchone()[0]
     assert abs(grenze - vor(days=30)) < timedelta(minutes=1)
 
@@ -255,6 +330,17 @@ def test_operation_vor_loeschgrenze_wird_abgelehnt(push, anna, annas_sammlung, d
 
     assert ergebnis[alt["op_id"]] == ("abgelehnt", "zu_alt")
     assert ergebnis[neu["op_id"]] == ("angenommen", None)  # die letzten 30 Tage gehen durch
+
+
+def test_alte_loeschung_wird_angenommen(push, pull, anna, annas_sammlung, db):
+    """Eine Löschung nennt die Erfassungen, die sie entfernt. Das ist auch nach
+    langer Zeit offline noch eindeutig, deshalb gibt es hier kein zu_alt."""
+    db.execute("SELECT loeschmarker_aufraeumen()")
+    eintrag = pull(anna)["eintraege"][0]
+    ids = [e["id"] for e in eintrag["erfassungen"]]
+    alt = op("loeschen", annas_sammlung, zeitpunkt=vor(days=40), kennzeichen=eintrag["kennzeichen"], erfassungen=ids)
+
+    assert push(anna, alt)[alt["op_id"]] == ("angenommen", None)
 
 
 def test_stand_vor_loeschgrenze_liefert_alles(pull, anna, annas_sammlung, db):

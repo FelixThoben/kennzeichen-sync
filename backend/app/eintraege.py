@@ -1,82 +1,109 @@
-"""Einträge: Operationen anwenden und den aktuellen Zustand lesen.
+"""Einträge: Erfassungen hinzufügen und entfernen, Zustand lesen.
 
-Die Regeln für das Zusammenführen stehen in der Datenbankfunktion
-eintrag_anwenden (Migration 0004). Diese Datei ist nur eine dünne Hülle,
-die der Sync-Endpunkt (Woche 7) aufruft.
+Ein Eintrag besteht aus einer Menge von Erfassungen, jede mit eigener Kennung
+(Migration 0007). Die Regeln stehen in den Datenbankfunktionen
+erfassung_hinzufuegen und erfassungen_entfernen; diese Datei ist nur eine dünne
+Hülle, die der Sync-Endpunkt aufruft.
 """
 
 from datetime import datetime
+from itertools import groupby
 from uuid import UUID
 
 import psycopg
 from pydantic import BaseModel
 
 
+class Erfassung(BaseModel):
+    """Eine Erfassung: wer hat das Kennzeichen wann gesehen."""
+
+    id: UUID
+    erfasst_am: datetime
+    erfasst_von: UUID
+    entfernt: bool
+
+
 class Eintrag(BaseModel):
-    """Zustand eines Eintrags, wie er in der Datenbank steht."""
+    """Ein Kennzeichen in einer Sammlung mit allen seinen Erfassungen."""
 
     sammlung_id: UUID
     kennzeichen: str
-    erfasst_am: datetime | None
-    erfasst_von: UUID | None
-    zuletzt_erfasst_am: datetime | None
-    zuletzt_erfasst_von: UUID | None
-    geloescht_am: datetime | None
     geaendert_am: datetime
+    erfassungen: list[Erfassung]
+
+    @property
+    def gueltige(self) -> list[Erfassung]:
+        return [e for e in self.erfassungen if not e.entfernt]
 
     @property
     def sichtbar(self) -> bool:
-        """Sichtbar, wenn erfasst und die letzte Erfassung nicht vor der Löschung liegt.
-
-        Bei Gleichstand gewinnt das Erfassen.
-        """
-        if self.zuletzt_erfasst_am is None:
-            return False
-        return self.geloescht_am is None or self.zuletzt_erfasst_am >= self.geloescht_am
+        """Sichtbar, solange mindestens eine Erfassung nicht entfernt ist."""
+        return bool(self.gueltige)
 
     @property
-    def angezeigt(self) -> tuple[datetime, UUID] | None:
-        """Welcher Zeitpunkt und welche Person in der App angezeigt werden.
+    def angezeigt(self) -> Erfassung | None:
+        """Die früheste nicht entfernte Erfassung (FA-11).
 
-        Normalerweise die erste Erfassung (FA-11). Liegt eine Löschung dazwischen,
-        ist die erste Erfassung durch sie überholt; dann gilt die letzte.
+        Bei gleichem Zeitpunkt entscheiden Nutzer-ID und Kennung, damit auf jedem
+        Gerät dieselbe Erfassung angezeigt wird.
         """
-        if not self.sichtbar:
-            return None
-        if self.geloescht_am is None or self.erfasst_am > self.geloescht_am:
-            return self.erfasst_am, self.erfasst_von
-        return self.zuletzt_erfasst_am, self.zuletzt_erfasst_von
+        return min(
+            self.gueltige,
+            key=lambda e: (e.erfasst_am, str(e.erfasst_von), str(e.id)),
+            default=None,
+        )
 
 
-def erfassen(conn: psycopg.Connection, sammlung_id: UUID, kennzeichen: str, zeitpunkt: datetime) -> None:
-    """Erfassung anwenden. Urheber ist immer der Nutzer aus dem Nutzerkontext."""
+# Spalten für gruppieren(): erst der Eintrag, dann je Zeile eine Erfassung.
+SPALTEN = """e.sammlung_id, e.kennzeichen, e.geaendert_am,
+             f.id, f.erfasst_am, f.erfasst_von, f.entfernt_am IS NOT NULL"""
+
+
+def gruppieren(zeilen) -> list[Eintrag]:
+    """Zeilen aus eintrag JOIN erfassung (nach Eintrag sortiert) zu Einträgen bündeln."""
+    eintraege = []
+    for (sammlung_id, kennzeichen, geaendert_am), gruppe in groupby(zeilen, key=lambda z: z[:3]):
+        eintraege.append(Eintrag(
+            sammlung_id=sammlung_id,
+            kennzeichen=kennzeichen,
+            geaendert_am=geaendert_am,
+            erfassungen=[
+                Erfassung(id=z[3], erfasst_am=z[4], erfasst_von=z[5], entfernt=z[6])
+                for z in gruppe
+            ],
+        ))
+    return eintraege
+
+
+def erfassen(
+    conn: psycopg.Connection, erfassung_id: UUID, sammlung_id: UUID, kennzeichen: str, zeitpunkt: datetime
+) -> None:
+    """Erfassung hinzufügen. Urheber ist immer der Nutzer aus dem Nutzerkontext."""
     conn.execute(
-        "SELECT eintrag_anwenden(%s, %s, 'erfassen', %s)",
-        (sammlung_id, kennzeichen, zeitpunkt),
+        "SELECT erfassung_hinzufuegen(%s, %s, %s, %s)",
+        (erfassung_id, sammlung_id, kennzeichen, zeitpunkt),
     )
 
 
-def loeschen(conn: psycopg.Connection, sammlung_id: UUID, kennzeichen: str, zeitpunkt: datetime) -> None:
-    """Löschung anwenden (setzt bzw. verschiebt den Löschmarker)."""
+def entfernen(conn: psycopg.Connection, sammlung_id: UUID, kennzeichen: str, erfassung_ids: list[UUID]) -> None:
+    """Die genannten Erfassungen entfernen, also die, die das löschende Gerät kannte."""
     conn.execute(
-        "SELECT eintrag_anwenden(%s, %s, 'loeschen', %s)",
-        (sammlung_id, kennzeichen, zeitpunkt),
+        "SELECT erfassungen_entfernen(%s, %s, %s::uuid[])",
+        (sammlung_id, kennzeichen, list(erfassung_ids)),
     )
 
 
 def lesen(conn: psycopg.Connection, sammlung_id: UUID, kennzeichen: str) -> Eintrag | None:
-    """Aktuellen Zustand eines Eintrags lesen (None, wenn es ihn nicht gibt oder er unsichtbar ist)."""
-    zeile = conn.execute(
-        """
-        SELECT sammlung_id, kennzeichen, erfasst_am, erfasst_von,
-               zuletzt_erfasst_am, zuletzt_erfasst_von, geloescht_am, geaendert_am
-        FROM eintrag
-        WHERE sammlung_id = %s AND kennzeichen = %s
+    """Einen Eintrag mit allen Erfassungen lesen (None, wenn es ihn nicht gibt)."""
+    zeilen = conn.execute(
+        f"""
+        SELECT {SPALTEN}
+        FROM eintrag e JOIN erfassung f
+             ON f.sammlung_id = e.sammlung_id AND f.kennzeichen = e.kennzeichen
+        WHERE e.sammlung_id = %s AND e.kennzeichen = %s
+        ORDER BY f.erfasst_am, f.id
         """,
         (sammlung_id, kennzeichen),
-    ).fetchone()
-    if zeile is None:
-        return None
-    felder = ["sammlung_id", "kennzeichen", "erfasst_am", "erfasst_von",
-              "zuletzt_erfasst_am", "zuletzt_erfasst_von", "geloescht_am", "geaendert_am"]
-    return Eintrag(**dict(zip(felder, zeile)))
+    ).fetchall()
+    eintraege = gruppieren(zeilen)
+    return eintraege[0] if eintraege else None

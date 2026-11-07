@@ -32,7 +32,7 @@ def test_app_user_ist_eingeschraenkt(app_db):
 
 def test_ohne_nutzerkontext_ist_nichts_sichtbar(app_db, annas_sammlung):
     # Fail-closed: Vergisst die API den Kontext, sieht sie nichts statt alles.
-    for tabelle in ["nutzer", "sammlung", "mitgliedschaft", "eintrag"]:
+    for tabelle in ["nutzer", "sammlung", "mitgliedschaft", "eintrag", "erfassung"]:
         anzahl = app_db.execute(f"SELECT count(*) FROM {tabelle}").fetchone()[0]
         assert anzahl == 0, tabelle
 
