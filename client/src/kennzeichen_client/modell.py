@@ -2,6 +2,7 @@
 
 dataclasses statt pydantic, weil pydantic unter iOS nicht verfügbar ist.
 Kennungen sind Texte (UUIDs als Zeichenkette), Zeitpunkte timezone-aware datetimes.
+Alle Klassen sind unveränderlich (frozen): Jede Änderung erzeugt ein neues Objekt.
 """
 
 from dataclasses import dataclass
@@ -17,41 +18,57 @@ class Sammlung:
 
 
 @dataclass(frozen=True)
+class Erfassung:
+    """Wer hat das Kennzeichen wann gesehen. Die Kennung vergibt das Gerät."""
+
+    id: str
+    erfasst_am: datetime
+    erfasst_von: str
+    entfernt: bool = False
+
+
+@dataclass(frozen=True)
 class Eintrag:
-    """Zustand eines Eintrags, aufgebaut wie auf dem Server."""
+    """Ein Kennzeichen in einer Sammlung mit allen seinen Erfassungen (wie auf dem Server).
+
+    Die Erfassungen sind nach Kennung sortiert, damit zwei Einträge mit denselben
+    Erfassungen auch als gleich gelten, egal in welcher Reihenfolge sie entstanden.
+    """
 
     sammlung_id: str
     kennzeichen: str
-    erfasst_am: datetime | None
-    erfasst_von: str | None
-    zuletzt_erfasst_am: datetime | None
-    zuletzt_erfasst_von: str | None
-    geloescht_am: datetime | None
+    erfassungen: tuple[Erfassung, ...] = ()
+
+    @property
+    def gueltige(self) -> tuple[Erfassung, ...]:
+        return tuple(e for e in self.erfassungen if not e.entfernt)
 
     @property
     def sichtbar(self) -> bool:
-        """Sichtbar, wenn erfasst und die letzte Erfassung nicht vor der Löschung liegt."""
-        if self.zuletzt_erfasst_am is None:
-            return False
-        return self.geloescht_am is None or self.zuletzt_erfasst_am >= self.geloescht_am
+        """Sichtbar, solange mindestens eine Erfassung nicht entfernt ist."""
+        return bool(self.gueltige)
 
     @property
-    def angezeigt(self) -> tuple[datetime, str] | None:
-        """Angezeigter Zeitpunkt und Person: die erste Erfassung (FA-11), nach
-        einer Löschung mit erneuter Erfassung die letzte."""
-        if not self.sichtbar:
-            return None
-        if self.geloescht_am is None or self.erfasst_am > self.geloescht_am:
-            return self.erfasst_am, self.erfasst_von
-        return self.zuletzt_erfasst_am, self.zuletzt_erfasst_von
+    def angezeigt(self) -> Erfassung | None:
+        """Die früheste nicht entfernte Erfassung (FA-11).
+
+        Bei gleichem Zeitpunkt entscheiden Nutzer-ID und Kennung, wie auf dem Server.
+        """
+        return min(self.gueltige, key=lambda e: (e.erfasst_am, e.erfasst_von, e.id), default=None)
+
+    def gueltig_erfasst_von(self, nutzer_id: str) -> bool:
+        """Hat dieser Nutzer hier eine nicht entfernte Erfassung?"""
+        return any(e.erfasst_von == nutzer_id for e in self.gueltige)
 
 
 @dataclass(frozen=True)
 class Operation:
     """Eine Zeile im Änderungsprotokoll: eine lokale Aktion, die noch zum Server muss.
 
-    art ist "sammlung_anlegen", "erfassen" oder "loeschen". Je nach Art sind
-    kennzeichen bzw. kriterium und bezeichnung gesetzt.
+    art ist "sammlung_anlegen", "erfassen" oder "loeschen".
+    - sammlung_anlegen: kriterium und bezeichnung sind gesetzt.
+    - erfassen: kennzeichen ist gesetzt; op_id ist zugleich die Kennung der Erfassung.
+    - loeschen: kennzeichen und erfassungen (die Kennungen, die das Gerät kannte).
     """
 
     op_id: str
@@ -61,3 +78,4 @@ class Operation:
     kennzeichen: str | None = None
     kriterium: str | None = None
     bezeichnung: str | None = None
+    erfassungen: tuple[str, ...] | None = None

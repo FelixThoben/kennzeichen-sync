@@ -3,19 +3,30 @@
 Die primäre Kopie der Daten: Die App arbeitet immer mit ihr, auch online.
 Sie enthält nur die Sammlungen, in denen der Nutzer Mitglied ist (FA-10).
 
-Vier Tabellen:
-- sammlung, eintrag:   aufgebaut wie auf dem Server
-- aenderungsprotokoll: noch nicht übertragene Änderungen (Grundlage für Push, FA-13)
-- abgleich:            eigene Nutzer-ID und Stand des letzten Abgleichs
+Fünf Tabellen:
+- sammlung, eintrag, erfassung: aufgebaut wie auf dem Server
+- aenderungsprotokoll:          noch nicht übertragene Änderungen (Grundlage für Push, FA-13)
+- abgleich:                     eigene Nutzer-ID und Stand des letzten Abgleichs
 """
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from kennzeichen_client.modell import Eintrag, Operation, Sammlung
+from itertools import groupby
+
+from kennzeichen_client.modell import Eintrag, Erfassung, Operation, Sammlung
+
+# Wird erhöht, wenn sich der Aufbau ändert. Eine ältere Datei wird neu angelegt;
+# das ist vertretbar, solange es keine echten Nutzerdaten gibt.
+# 1: erste/letzte Erfassung und Löschmarker im Eintrag
+# 2: Erfassungen mit eigener Kennung (OR-Set)
+SCHEMA_VERSION = 2
+
+ALTE_TABELLEN = ["aenderungsprotokoll", "erfassung", "eintrag", "sammlung", "abgleich"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sammlung (
@@ -25,18 +36,30 @@ CREATE TABLE IF NOT EXISTS sammlung (
     erstellt_von TEXT NOT NULL
 );
 
--- Gleicher Aufbau wie auf dem Server: Schlüssel aus Sammlung und Kennzeichen,
--- erste und letzte Erfassung, Löschmarker. Zeitpunkte als ISO-Text in UTC.
+-- Gleicher Aufbau wie auf dem Server: Der Eintrag ist nur der Schlüssel aus
+-- Sammlung und Kennzeichen, die Angaben stehen in seinen Erfassungen.
 CREATE TABLE IF NOT EXISTS eintrag (
-    sammlung_id         TEXT NOT NULL REFERENCES sammlung (id) ON DELETE CASCADE,
-    kennzeichen         TEXT NOT NULL,
-    erfasst_am          TEXT,
-    erfasst_von         TEXT,
-    zuletzt_erfasst_am  TEXT,
-    zuletzt_erfasst_von TEXT,
-    geloescht_am        TEXT,
+    sammlung_id TEXT NOT NULL REFERENCES sammlung (id) ON DELETE CASCADE,
+    kennzeichen TEXT NOT NULL,
     PRIMARY KEY (sammlung_id, kennzeichen)
 );
+
+-- Zeitpunkte als ISO-Text in UTC. entfernt: 0 = gilt, 1 = entfernt (Löschmarker).
+-- "Je Nutzer höchstens eine gültige Erfassung" ist hier bewusst KEINE Bedingung:
+-- Beim Abgleich kann kurz eine Erfassung vom zweiten Gerät desselben Nutzers
+-- ankommen, bevor die eigene als abgelehnt verworfen ist. Die Regel prüft
+-- aktionen.erfassen, der Server erzwingt sie.
+CREATE TABLE IF NOT EXISTS erfassung (
+    id          TEXT PRIMARY KEY,
+    sammlung_id TEXT NOT NULL,
+    kennzeichen TEXT NOT NULL,
+    erfasst_am  TEXT NOT NULL,
+    erfasst_von TEXT NOT NULL,
+    entfernt    INTEGER NOT NULL DEFAULT 0 CHECK (entfernt IN (0, 1)),
+    FOREIGN KEY (sammlung_id, kennzeichen)
+        REFERENCES eintrag (sammlung_id, kennzeichen) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS erfassung_eintrag_idx ON erfassung (sammlung_id, kennzeichen);
 
 -- Änderungsprotokoll: jede lokale Aktion, bis der Server sie angenommen hat.
 -- lfd hält die Reihenfolge fest, in der die Aktionen geschehen sind.
@@ -48,6 +71,7 @@ CREATE TABLE IF NOT EXISTS aenderungsprotokoll (
     kennzeichen TEXT,          -- bei erfassen und loeschen
     kriterium   TEXT,          -- bei sammlung_anlegen
     bezeichnung TEXT,          -- bei sammlung_anlegen
+    erfassungen TEXT,          -- bei loeschen: Kennungen als JSON-Liste
     zeitpunkt   TEXT NOT NULL  -- Gerätezeit der Aktion
 );
 
@@ -81,7 +105,16 @@ class LokaleDatenbank:
         self._in_transaktion = False
         # SQLite prüft Fremdschlüssel nur, wenn man es je Verbindung einschaltet.
         self.verbindung.execute("PRAGMA foreign_keys = ON")
+        self._schema_anlegen()
+
+    def _schema_anlegen(self) -> None:
+        """Legt die Tabellen an. Eine Datei mit älterem Aufbau wird dabei geleert."""
+        version = self.verbindung.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            for tabelle in ALTE_TABELLEN:
+                self.verbindung.execute(f"DROP TABLE IF EXISTS {tabelle}")
         self.verbindung.executescript(SCHEMA)
+        self.verbindung.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def schliessen(self) -> None:
         self.verbindung.close()
@@ -134,7 +167,7 @@ class LokaleDatenbank:
             )
 
     def sammlung_entfernen(self, sammlung_id: str) -> None:
-        """Entfernt eine Sammlung samt Einträgen vom Gerät (z. B. nach Austritt, NFA-03)."""
+        """Entfernt eine Sammlung samt Einträgen und Erfassungen vom Gerät (z. B. nach Austritt, NFA-03)."""
         with self.transaktion():
             self.verbindung.execute("DELETE FROM sammlung WHERE id = ?", (sammlung_id,))
 
@@ -153,49 +186,76 @@ class LokaleDatenbank:
         ).fetchall()
         return [Sammlung(*z) for z in zeilen]
 
-    # --- Einträge ---------------------------------------------------------------
+    # --- Einträge und Erfassungen -----------------------------------------------
 
-    _EINTRAG_SPALTEN = (
-        "sammlung_id, kennzeichen, erfasst_am, erfasst_von, "
-        "zuletzt_erfasst_am, zuletzt_erfasst_von, geloescht_am"
-    )
+    _SPALTEN = """e.sammlung_id, e.kennzeichen,
+                  f.id, f.erfasst_am, f.erfasst_von, f.entfernt"""
 
     @staticmethod
-    def _zu_eintrag(zeile: tuple) -> Eintrag:
-        s_id, kz, ea, ev, za, zv, ga = zeile
-        return Eintrag(s_id, kz, text_zu_zeit(ea), ev, text_zu_zeit(za), zv, text_zu_zeit(ga))
+    def _zu_eintraegen(zeilen) -> list[Eintrag]:
+        """Zeilen aus eintrag JOIN erfassung (nach Eintrag und Kennung sortiert) bündeln."""
+        eintraege = []
+        for (s_id, kz), gruppe in groupby(zeilen, key=lambda z: z[:2]):
+            erfassungen = tuple(
+                Erfassung(id_, text_zu_zeit(am), von, bool(entfernt))
+                for _, _, id_, am, von, entfernt in gruppe
+                if id_ is not None
+            )
+            eintraege.append(Eintrag(s_id, kz, erfassungen))
+        return eintraege
 
     def eintrag_lesen(self, sammlung_id: str, kennzeichen: str) -> Eintrag | None:
-        """Ein Eintrag, auch wenn er gerade gelöscht (unsichtbar) ist."""
-        zeile = self.verbindung.execute(
-            f"SELECT {self._EINTRAG_SPALTEN} FROM eintrag WHERE sammlung_id = ? AND kennzeichen = ?",
+        """Ein Eintrag mit allen Erfassungen, auch den entfernten."""
+        zeilen = self.verbindung.execute(
+            f"""
+            SELECT {self._SPALTEN}
+            FROM eintrag e LEFT JOIN erfassung f
+                 ON f.sammlung_id = e.sammlung_id AND f.kennzeichen = e.kennzeichen
+            WHERE e.sammlung_id = ? AND e.kennzeichen = ?
+            ORDER BY f.id
+            """,
             (sammlung_id, kennzeichen),
-        ).fetchone()
-        return None if zeile is None else self._zu_eintrag(zeile)
+        ).fetchall()
+        eintraege = self._zu_eintraegen(zeilen)
+        return eintraege[0] if eintraege else None
 
     def eintrag_schreiben(self, e: Eintrag) -> None:
-        """Speichert den vollständigen Zustand eines Eintrags (neu oder überschreibend)."""
-        self.verbindung.execute(
-            f"""
-            INSERT INTO eintrag ({self._EINTRAG_SPALTEN}) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (sammlung_id, kennzeichen) DO UPDATE SET
-                erfasst_am = excluded.erfasst_am,
-                erfasst_von = excluded.erfasst_von,
-                zuletzt_erfasst_am = excluded.zuletzt_erfasst_am,
-                zuletzt_erfasst_von = excluded.zuletzt_erfasst_von,
-                geloescht_am = excluded.geloescht_am
-            """,
-            (e.sammlung_id, e.kennzeichen, zeit_zu_text(e.erfasst_am), e.erfasst_von,
-             zeit_zu_text(e.zuletzt_erfasst_am), e.zuletzt_erfasst_von, zeit_zu_text(e.geloescht_am)),
-        )
+        """Speichert einen Eintrag samt Erfassungen.
+
+        Erfassungen werden nur hinzugefügt oder als entfernt markiert. Eine bereits
+        entfernte Erfassung bleibt entfernt, auch wenn ein älterer Stand
+        geschrieben wird (MAX).
+        """
+        with self.transaktion():
+            self.verbindung.execute(
+                "INSERT OR IGNORE INTO eintrag (sammlung_id, kennzeichen) VALUES (?, ?)",
+                (e.sammlung_id, e.kennzeichen),
+            )
+            self.verbindung.executemany(
+                """
+                INSERT INTO erfassung (id, sammlung_id, kennzeichen, erfasst_am, erfasst_von, entfernt)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET entfernt = max(entfernt, excluded.entfernt)
+                """,
+                [
+                    (f.id, e.sammlung_id, e.kennzeichen, zeit_zu_text(f.erfasst_am), f.erfasst_von, int(f.entfernt))
+                    for f in e.erfassungen
+                ],
+            )
 
     def eintraege(self, sammlung_id: str) -> list[Eintrag]:
         """Die sichtbaren Einträge einer Sammlung, nach Kennzeichen sortiert (für die Liste)."""
         zeilen = self.verbindung.execute(
-            f"SELECT {self._EINTRAG_SPALTEN} FROM eintrag WHERE sammlung_id = ? ORDER BY kennzeichen",
+            f"""
+            SELECT {self._SPALTEN}
+            FROM eintrag e LEFT JOIN erfassung f
+                 ON f.sammlung_id = e.sammlung_id AND f.kennzeichen = e.kennzeichen
+            WHERE e.sammlung_id = ?
+            ORDER BY e.kennzeichen, f.id
+            """,
             (sammlung_id,),
         ).fetchall()
-        return [e for e in map(self._zu_eintrag, zeilen) if e.sichtbar]
+        return [e for e in self._zu_eintraegen(zeilen) if e.sichtbar]
 
     # --- Änderungsprotokoll -----------------------------------------------------
 
@@ -203,24 +263,26 @@ class LokaleDatenbank:
         self.verbindung.execute(
             """
             INSERT INTO aenderungsprotokoll
-                (op_id, art, sammlung_id, kennzeichen, kriterium, bezeichnung, zeitpunkt)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (op_id, art, sammlung_id, kennzeichen, kriterium, bezeichnung, erfassungen, zeitpunkt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (op.op_id, op.art, op.sammlung_id, op.kennzeichen, op.kriterium,
-             op.bezeichnung, zeit_zu_text(op.zeitpunkt)),
+            (op.op_id, op.art, op.sammlung_id, op.kennzeichen, op.kriterium, op.bezeichnung,
+             None if op.erfassungen is None else json.dumps(list(op.erfassungen)),
+             zeit_zu_text(op.zeitpunkt)),
         )
 
     def ausstehende_operationen(self) -> list[Operation]:
         """Alle noch nicht übertragenen Aktionen in der Reihenfolge, in der sie geschahen."""
         zeilen = self.verbindung.execute(
             """
-            SELECT op_id, art, sammlung_id, zeitpunkt, kennzeichen, kriterium, bezeichnung
+            SELECT op_id, art, sammlung_id, zeitpunkt, kennzeichen, kriterium, bezeichnung, erfassungen
             FROM aenderungsprotokoll ORDER BY lfd
             """
         ).fetchall()
         return [
-            Operation(op_id, art, s_id, text_zu_zeit(zeit), kz, krit, bez)
-            for op_id, art, s_id, zeit, kz, krit, bez in zeilen
+            Operation(op_id, art, s_id, text_zu_zeit(zeit), kz, krit, bez,
+                      None if ids is None else tuple(json.loads(ids)))
+            for op_id, art, s_id, zeit, kz, krit, bez, ids in zeilen
         ]
 
     def anzahl_ausstehend(self) -> int:

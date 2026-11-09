@@ -11,6 +11,7 @@ from kennzeichen_client.zuordnung import KeinePassendeSammlung
 
 T0 = datetime(2026, 10, 1, 10, 0, tzinfo=timezone.utc)
 ANNA = "00000000-0000-0000-0000-00000000000a"
+BEN = "00000000-0000-0000-0000-00000000000b"
 
 
 def um(minuten):
@@ -35,7 +36,8 @@ def anzahl(db, tabelle):
 def test_erfassen_in_alle_passenden_sammlungen(geraet):
     neu = aktionen.erfassen(geraet, "d-ab 1234", um(0))
 
-    assert {e.sammlung_id for e in neu} == {"s1", "s2"}          # FA-07
+    assert {e.eintrag.sammlung_id for e in neu} == {"s1", "s2"}  # FA-07
+    assert all(e.neu for e in neu)
     assert [e.kennzeichen for e in geraet.eintraege("s1")] == ["D AB 1234"]
     assert [e.kennzeichen for e in geraet.eintraege("s2")] == ["D AB 1234"]
     assert geraet.eintraege("s3") == []
@@ -46,6 +48,9 @@ def test_erfassen_in_alle_passenden_sammlungen(geraet):
         ("erfassen", "s2", "D AB 1234"),
     ]
     assert geraet.anzahl_ausstehend() == 2                        # FA-13
+    # Die op_id ist zugleich die Kennung der Erfassung
+    (erfassung,) = geraet.eintraege("s1")[0].erfassungen
+    assert erfassung.id == ops[0].op_id
 
 
 def test_ohne_passende_sammlung_wird_nichts_gespeichert(geraet):
@@ -63,14 +68,25 @@ def test_ungueltige_eingabe_wird_nicht_gespeichert(geraet):
     assert geraet.anzahl_ausstehend() == 0
 
 
-def test_zweimal_erfassen_ergibt_einen_eintrag(geraet):
+def test_selbst_zweimal_erfassen_aendert_nichts(geraet):
     aktionen.erfassen(geraet, "D AB 1234", um(0))
+    zweites_mal = aktionen.erfassen(geraet, "D AB 1234", um(5))
+
+    assert not any(e.neu for e in zweites_mal)                    # "schon von dir erfasst"
+    (e,) = geraet.eintraege("s1")
+    assert len(e.erfassungen) == 1
+    assert (e.angezeigt.erfasst_am, e.angezeigt.erfasst_von) == (um(0), ANNA)
+    assert geraet.anzahl_ausstehend() == 2                        # nur die ersten beiden
+
+
+def test_anderer_nutzer_erfasst_dasselbe_kennzeichen(geraet):
+    aktionen.erfassen(geraet, "D AB 1234", um(0))
+    geraet.nutzer_setzen(BEN)                                     # z. B. Ben am selben Gerät
     aktionen.erfassen(geraet, "D AB 1234", um(5))
 
-    (e,) = geraet.eintraege("s1")
-    assert e.angezeigt == (um(0), ANNA)                           # FA-11: früherer Zeitpunkt
-    assert e.zuletzt_erfasst_am == um(5)
-    assert geraet.anzahl_ausstehend() == 4                        # jede Aktion wird übertragen
+    (e,) = geraet.eintraege("s1")                                 # weiterhin ein Eintrag (FA-11)
+    assert {f.erfasst_von for f in e.erfassungen} == {ANNA, BEN}
+    assert e.angezeigt.erfasst_von == ANNA                        # früherer Zeitpunkt
 
 
 def test_ohne_anmeldung_keine_aktion(db):
@@ -87,8 +103,21 @@ def test_loeschen_wirkt_nur_in_einer_sammlung(geraet):
 
     assert geraet.eintraege("s1") == []                           # FA-09
     assert [e.kennzeichen for e in geraet.eintraege("s2")] == ["D AB 1234"]
-    assert geraet.ausstehende_operationen()[-1].art == "loeschen"
-    assert geraet.eintrag_lesen("s1", "D AB 1234").geloescht_am == um(10)  # Löschmarker bleibt
+    letzte = geraet.ausstehende_operationen()[-1]
+    gespeichert = geraet.eintrag_lesen("s1", "D AB 1234")
+    assert letzte.art == "loeschen"
+    assert letzte.erfassungen == tuple(f.id for f in gespeichert.erfassungen)  # die bekannten
+    assert all(f.entfernt for f in gespeichert.erfassungen)       # Löschmarker bleibt
+
+
+def test_loeschen_nennt_nur_gueltige_erfassungen(geraet):
+    aktionen.erfassen(geraet, "D AB 1234", um(0))
+    aktionen.loeschen(geraet, "s1", "D AB 1234", um(10))
+    aktionen.erfassen(geraet, "D AB 1234", um(20))
+    aktionen.loeschen(geraet, "s1", "D AB 1234", um(30))
+
+    zweite_loeschung = geraet.ausstehende_operationen()[-1]
+    assert len(zweite_loeschung.erfassungen) == 1                 # nicht die schon entfernte
 
 
 def test_loeschen_eines_nicht_vorhandenen_eintrags(geraet):
@@ -104,7 +133,8 @@ def test_neu_erfassen_nach_loeschen(geraet):
     aktionen.erfassen(geraet, "D AB 1234", um(20))
 
     (e,) = geraet.eintraege("s1")
-    assert e.angezeigt == (um(20), ANNA)                          # K4
+    assert (e.angezeigt.erfasst_am, e.angezeigt.erfasst_von) == (um(20), ANNA)  # K4
+    assert len(e.erfassungen) == 2                                # die entfernte und die neue
 
 
 # --- Sammlung anlegen ----------------------------------------------------------
@@ -148,6 +178,7 @@ def test_bei_fehler_mittendrin_wird_nichts_gespeichert(geraet, monkeypatch):
         aktionen.erfassen(geraet, "D AB 1234", um(0))
 
     assert anzahl(geraet, "eintrag") == 0
+    assert anzahl(geraet, "erfassung") == 0
     assert geraet.anzahl_ausstehend() == 0
 
 

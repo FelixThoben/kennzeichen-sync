@@ -1,58 +1,62 @@
-"""Eine Operation mit einem bestehenden Eintrag zusammenführen (LWW-element-Set).
+"""Regeln für das Zusammenführen von Erfassungen (Observed-Remove-Set).
 
-Dieselbe Regel wie die Datenbankfunktion eintrag_anwenden auf dem Server
-(Migration 0004), damit Gerät und Server bei denselben Operationen zum selben
-Ergebnis kommen:
+Dieselben Regeln wie auf dem Server (Migration 0007), damit Gerät und Server bei
+denselben Operationen zum selben Ergebnis kommen:
 
-- erste Erfassung  = frühester Zeitpunkt, bei Gleichstand kleinere Nutzer-ID
-- letzte Erfassung = spätester Zeitpunkt, bei Gleichstand größere Nutzer-ID
-- Löschmarker      = spätester Löschzeitpunkt
+- Erfassen fügt eine Erfassung hinzu. Gibt es die Kennung schon, ändert sich nichts.
+- Löschen markiert genau die genannten Erfassungen als entfernt. Unbekannte
+  Kennungen werden übergangen, entfernt bleibt entfernt.
+- Beim Abgleich werden die Erfassungen beider Seiten nach Kennung vereinigt;
+  entfernt ist eine Erfassung, sobald sie auf einer Seite entfernt ist.
 
-Weil nur Minimum und Maximum gebildet werden, spielt die Reihenfolge der
-Operationen keine Rolle (NFA-08), und eine doppelte Operation ändert nichts.
+Es wird nur hinzugefügt und nur als entfernt markiert, nie etwas zurückgenommen.
+Deshalb spielt die Reihenfolge keine Rolle (NFA-08), und doppelt Angewendetes
+ändert nichts (K6). Die Uhrzeit entscheidet über nichts, sie wird nur angezeigt.
 
-Nutzer-IDs werden als Text verglichen. Das entspricht der Sortierung von UUIDs in
-PostgreSQL, solange sie in der üblichen Schreibweise (Kleinbuchstaben) vorliegen.
+Die Regel "je Nutzer höchstens eine gültige Erfassung" steht nicht hier, sondern
+in aktionen.erfassen (Gerät) und im Index erfassung_einmal_je_nutzer (Server).
 """
 
+from collections.abc import Iterable
 from dataclasses import replace
-from datetime import datetime
 
-from kennzeichen_client.modell import Eintrag
+from kennzeichen_client.modell import Eintrag, Erfassung
 
 
-def anwenden(
-    bestehend: Eintrag | None,
-    sammlung_id: str,
-    kennzeichen: str,
-    art: str,
-    zeitpunkt: datetime,
-    nutzer_id: str,
+def _mit(eintrag: Eintrag, erfassungen: dict[str, Erfassung]) -> Eintrag:
+    """Eintrag mit diesen Erfassungen, nach Kennung sortiert (siehe Eintrag)."""
+    return replace(eintrag, erfassungen=tuple(erfassungen[k] for k in sorted(erfassungen)))
+
+
+def hinzufuegen(
+    bestehend: Eintrag | None, sammlung_id: str, kennzeichen: str, erfassung: Erfassung
 ) -> Eintrag:
-    """Liefert den neuen Zustand des Eintrags. bestehend=None heißt: gibt es noch nicht."""
-    if bestehend is None:
-        bestehend = Eintrag(sammlung_id, kennzeichen, None, None, None, None, None)
+    """Eine Erfassung hinzufügen. bestehend=None heißt: Den Eintrag gibt es noch nicht."""
+    eintrag = bestehend or Eintrag(sammlung_id, kennzeichen)
+    erfassungen = {e.id: e for e in eintrag.erfassungen}
+    if erfassung.id in erfassungen:
+        return eintrag  # schon bekannt, etwa doppelt geliefert
+    erfassungen[erfassung.id] = erfassung
+    return _mit(eintrag, erfassungen)
 
-    if art == "erfassen":
-        neu = (zeitpunkt, nutzer_id)
 
-        erste = (bestehend.erfasst_am, bestehend.erfasst_von)
-        if bestehend.erfasst_am is None or neu < erste:
-            erste = neu
+def entfernen(bestehend: Eintrag, ids: Iterable[str]) -> Eintrag:
+    """Die genannten Erfassungen als entfernt markieren."""
+    ids = set(ids)
+    erfassungen = {
+        e.id: replace(e, entfernt=True) if e.id in ids else e for e in bestehend.erfassungen
+    }
+    return _mit(bestehend, erfassungen)
 
-        letzte = (bestehend.zuletzt_erfasst_am, bestehend.zuletzt_erfasst_von)
-        if bestehend.zuletzt_erfasst_am is None or neu > letzte:
-            letzte = neu
 
-        return replace(
-            bestehend,
-            erfasst_am=erste[0], erfasst_von=erste[1],
-            zuletzt_erfasst_am=letzte[0], zuletzt_erfasst_von=letzte[1],
-        )
-
-    if art == "loeschen":
-        if bestehend.geloescht_am is None or zeitpunkt > bestehend.geloescht_am:
-            return replace(bestehend, geloescht_am=zeitpunkt)
-        return bestehend
-
-    raise ValueError("Unbekannte Art der Operation")
+def vereinigen(a: Eintrag | None, b: Eintrag | None) -> Eintrag:
+    """Zwei Stände desselben Eintrags zusammenführen, etwa lokal und vom Server."""
+    if a is None or b is None:
+        return a or b
+    erfassungen = {e.id: e for e in a.erfassungen}
+    for e in b.erfassungen:
+        if e.id in erfassungen:
+            erfassungen[e.id] = replace(e, entfernt=e.entfernt or erfassungen[e.id].entfernt)
+        else:
+            erfassungen[e.id] = e
+    return _mit(a, erfassungen)

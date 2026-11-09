@@ -6,13 +6,14 @@ beides gespeichert oder nichts. Übertragen wird erst beim Abgleich (sync.py).
 """
 
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from kennzeichen_client.lokale_db import LokaleDatenbank
-from kennzeichen_client.modell import Eintrag, Operation, Sammlung
+from kennzeichen_client.modell import Eintrag, Erfassung, Operation, Sammlung
 from kennzeichen_client.zuordnung import zuordnen
-from kennzeichen_client.zusammenfuehren import anwenden
+from kennzeichen_client.zusammenfuehren import entfernen, hinzufuegen
 
 # Wie auf dem Server: Kriterium 1-2 Großbuchstaben, Bezeichnung 1-100 Zeichen.
 KRITERIUM = re.compile(r"[A-Z]{1,2}")
@@ -45,46 +46,66 @@ def _neue_id() -> str:
     return str(uuid4())
 
 
-def erfassen(db: LokaleDatenbank, eingabe: str, zeitpunkt: datetime | None = None) -> list[Eintrag]:
-    """Kennzeichen erfassen: in jeder passenden eigenen Sammlung ein Eintrag (FA-06, FA-07).
+@dataclass(frozen=True)
+class Erfasst:
+    """Ergebnis von erfassen() für eine Sammlung.
+
+    neu=False heißt: Der Nutzer hatte das Kennzeichen hier schon erfasst; die App
+    zeigt dann "schon von dir erfasst".
+    """
+
+    eintrag: Eintrag
+    neu: bool
+
+
+def erfassen(db: LokaleDatenbank, eingabe: str, zeitpunkt: datetime | None = None) -> list[Erfasst]:
+    """Kennzeichen erfassen: in jeder passenden eigenen Sammlung (FA-06, FA-07).
 
     Gibt es keine passende Sammlung, löst zuordnen() KeinePassendeSammlung aus,
-    und es wird nichts gespeichert (FA-08). Ist das Kennzeichen schon da, wird
-    nur die letzte Erfassung aktualisiert; es entsteht kein zweiter Eintrag (FA-11).
+    und es wird nichts gespeichert (FA-08). Je Sammlung entsteht eine neue
+    Erfassung mit eigener Kennung, außer der Nutzer hat das Kennzeichen dort schon
+    gültig erfasst (höchstens eine Erfassung je Nutzer). Haben es andere erfasst,
+    kommt die eigene Erfassung hinzu; einen zweiten Eintrag gibt es nie (FA-11).
     """
     nutzer_id = _nutzer(db)
     zeit = zeitpunkt or _jetzt()
     kennzeichen, sammlungen = zuordnen(db, eingabe)
-
     ergebnis = []
     with db.transaktion():
         for sammlung in sammlungen:
             bisher = db.eintrag_lesen(sammlung.id, kennzeichen)
-            neu = anwenden(bisher, sammlung.id, kennzeichen, "erfassen", zeit, nutzer_id)
+            if bisher is not None and bisher.gueltig_erfasst_von(nutzer_id):
+                ergebnis.append(Erfasst(bisher, neu=False))
+                continue
+            op_id = _neue_id()  # zugleich die Kennung der Erfassung
+            neu = hinzufuegen(bisher, sammlung.id, kennzeichen, Erfassung(op_id, zeit, nutzer_id))
             db.eintrag_schreiben(neu)
             db.protokoll_anhaengen(
-                Operation(_neue_id(), "erfassen", sammlung.id, zeit, kennzeichen=kennzeichen)
+                Operation(op_id, "erfassen", sammlung.id, zeit, kennzeichen=kennzeichen)
             )
-            ergebnis.append(neu)
+            ergebnis.append(Erfasst(neu, neu=True))
     return ergebnis
 
 
 def loeschen(
     db: LokaleDatenbank, sammlung_id: str, kennzeichen: str, zeitpunkt: datetime | None = None
 ) -> Eintrag:
-    """Eintrag löschen, nur in dieser einen Sammlung (FA-09). Setzt den Löschmarker."""
-    nutzer_id = _nutzer(db)
-    zeit = zeitpunkt or _jetzt()
+    """Eintrag löschen, nur in dieser einen Sammlung (FA-09).
 
+    Entfernt werden genau die Erfassungen, die das Gerät jetzt kennt (FA-12). Ihre
+    Kennungen gehen mit der Operation an den Server.
+    """
+    _nutzer(db)
+    zeit = zeitpunkt or _jetzt()
     bisher = db.eintrag_lesen(sammlung_id, kennzeichen)
     if bisher is None or not bisher.sichtbar:
         raise EintragNichtGefunden("Eintrag nicht vorhanden")
-
-    neu = anwenden(bisher, sammlung_id, kennzeichen, "loeschen", zeit, nutzer_id)
+    ids = tuple(e.id for e in bisher.gueltige)
+    neu = entfernen(bisher, ids)
     with db.transaktion():
         db.eintrag_schreiben(neu)
         db.protokoll_anhaengen(
-            Operation(_neue_id(), "loeschen", sammlung_id, zeit, kennzeichen=kennzeichen)
+            Operation(_neue_id(), "loeschen", sammlung_id, zeit, kennzeichen=kennzeichen, erfassungen=ids)
         )
     return neu
 
