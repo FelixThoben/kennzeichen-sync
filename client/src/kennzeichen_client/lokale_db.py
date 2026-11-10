@@ -149,6 +149,15 @@ class LokaleDatenbank:
     def nutzer_setzen(self, nutzer_id: str) -> None:
         self.verbindung.execute("UPDATE abgleich SET nutzer_id = ? WHERE id = 1", (nutzer_id,))
 
+    # --- Stand des letzten Abgleichs ---------------------------------------------
+
+    def stand(self) -> datetime | None:
+        """Serverzeit des letzten Pulls (Stand X); None, wenn noch nie abgeglichen wurde."""
+        return text_zu_zeit(self.verbindung.execute("SELECT stand FROM abgleich WHERE id = 1").fetchone()[0])
+
+    def stand_setzen(self, stand: datetime | None) -> None:
+        self.verbindung.execute("UPDATE abgleich SET stand = ? WHERE id = 1", (zeit_zu_text(stand),))
+
     # --- Sammlungen -------------------------------------------------------------
 
     def sammlung_speichern(self, sammlung: Sammlung) -> None:
@@ -224,7 +233,8 @@ class LokaleDatenbank:
 
         Erfassungen werden nur hinzugefügt oder als entfernt markiert. Eine bereits
         entfernte Erfassung bleibt entfernt, auch wenn ein älterer Stand
-        geschrieben wird (MAX).
+        geschrieben wird (MAX). Zeitpunkt und Person werden übernommen, weil der
+        Server einen Zeitpunkt aus der Zukunft kappt (K11).
         """
         with self.transaktion():
             self.verbindung.execute(
@@ -235,7 +245,10 @@ class LokaleDatenbank:
                 """
                 INSERT INTO erfassung (id, sammlung_id, kennzeichen, erfasst_am, erfasst_von, entfernt)
                 VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (id) DO UPDATE SET entfernt = max(entfernt, excluded.entfernt)
+                ON CONFLICT (id) DO UPDATE SET
+                    erfasst_am = excluded.erfasst_am,
+                    erfasst_von = excluded.erfasst_von,
+                    entfernt = max(entfernt, excluded.entfernt)
                 """,
                 [
                     (f.id, e.sammlung_id, e.kennzeichen, zeit_zu_text(f.erfasst_am), f.erfasst_von, int(f.entfernt))
@@ -256,6 +269,44 @@ class LokaleDatenbank:
             (sammlung_id,),
         ).fetchall()
         return [e for e in self._zu_eintraegen(zeilen) if e.sichtbar]
+
+    def erfassung_verwerfen(self, erfassung_id: str) -> None:
+        """Eine Erfassung physisch löschen, etwa weil der Server sie abgelehnt hat.
+
+        Hat der Eintrag danach keine Erfassung mehr, verschwindet auch er.
+        """
+        with self.transaktion():
+            self.verbindung.execute("DELETE FROM erfassung WHERE id = ?", (erfassung_id,))
+            self._leere_eintraege_loeschen()
+
+    def eintraege_loeschen(self, sammlung_id: str) -> None:
+        """Alle Einträge einer Sammlung samt Erfassungen löschen (vollständiger Abgleich)."""
+        self.verbindung.execute("DELETE FROM eintrag WHERE sammlung_id = ?", (sammlung_id,))
+
+    def aufraeumen(self, behalten: set[str]) -> int:
+        """Entfernte Erfassungen physisch löschen, die der Server schon kennt (NFA-03).
+
+        behalten: Kennungen, die eine noch nicht übertragene Operation nennt. Diese
+        Löschmarker werden noch für den Push gebraucht. Liefert die Zahl der
+        gelöschten Erfassungen.
+        """
+        with self.transaktion():
+            entfernt = [z[0] for z in self.verbindung.execute("SELECT id FROM erfassung WHERE entfernt = 1")]
+            weg = [(i,) for i in entfernt if i not in behalten]
+            self.verbindung.executemany("DELETE FROM erfassung WHERE id = ?", weg)
+            self._leere_eintraege_loeschen()
+        return len(weg)
+
+    def _leere_eintraege_loeschen(self) -> None:
+        self.verbindung.execute(
+            """
+            DELETE FROM eintrag
+            WHERE NOT EXISTS (
+                SELECT 1 FROM erfassung f
+                WHERE f.sammlung_id = eintrag.sammlung_id AND f.kennzeichen = eintrag.kennzeichen
+            )
+            """
+        )
 
     # --- Änderungsprotokoll -----------------------------------------------------
 
@@ -284,6 +335,10 @@ class LokaleDatenbank:
                       None if ids is None else tuple(json.loads(ids)))
             for op_id, art, s_id, zeit, kz, krit, bez, ids in zeilen
         ]
+
+    def protokoll_entfernen(self, op_id: str) -> None:
+        """Eine Operation aus dem Protokoll nehmen, wenn der Server geantwortet hat."""
+        self.verbindung.execute("DELETE FROM aenderungsprotokoll WHERE op_id = ?", (op_id,))
 
     def anzahl_ausstehend(self) -> int:
         """Zahl der noch nicht übertragenen Änderungen (Anzeige nach FA-13)."""
