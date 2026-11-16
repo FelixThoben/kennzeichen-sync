@@ -31,35 +31,61 @@ class VerbindungsFehler(Exception):
 
 
 class ServerFehler(Exception):
-    """Der Server hat mit einem Fehler geantwortet, z. B. 401 bei ungültigem Token."""
+    """Der Server hat mit einem Fehler geantwortet, z. B. 401 bei ungültigem Token.
+
+    meldung ist der Text, den der Server mitschickt (FastAPI: "detail").
+    """
 
     def __init__(self, status: int, meldung: str = ""):
         super().__init__(f"Server antwortet mit {status}: {meldung}")
         self.status = status
+        self.meldung = meldung
 
 
 class Verbindung:
-    """Schickt JSON per POST an den Server und liefert die JSON-Antwort."""
+    """Schickt JSON an den Server und liefert die JSON-Antwort.
 
-    def __init__(self, server_url: str, token: str, zeitlimit: float = 15):
+    token=None für Anfragen ohne Anmeldung (Registrierung).
+    """
+
+    def __init__(self, server_url: str, token: str | None, zeitlimit: float = 15):
         self.server_url = server_url.rstrip("/")
         self.token = token
         self.zeitlimit = zeitlimit
 
-    def post(self, pfad: str, daten: dict) -> dict:
+    def anfrage(self, methode: str, pfad: str, daten: dict | None = None):
+        """Antwort als dict bzw. list; None bei leerer Antwort (204)."""
+        kopf = {"Content-Type": "application/json"}
+        if self.token is not None:
+            kopf["Authorization"] = f"Bearer {self.token}"
         anfrage = urllib.request.Request(
             self.server_url + pfad,
-            data=json.dumps(daten).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
-            method="POST",
+            data=None if daten is None else json.dumps(daten).encode("utf-8"),
+            headers=kopf,
+            method=methode,
         )
         try:
             with urllib.request.urlopen(anfrage, timeout=self.zeitlimit) as antwort:
-                return json.loads(antwort.read())
+                inhalt = antwort.read()
+                return json.loads(inhalt) if inhalt else None
         except urllib.error.HTTPError as fehler:
-            raise ServerFehler(fehler.code, fehler.reason) from fehler
+            raise ServerFehler(fehler.code, _meldung(fehler)) from fehler
         except (urllib.error.URLError, TimeoutError, OSError) as fehler:
             raise VerbindungsFehler(str(fehler)) from fehler
+
+    def post(self, pfad: str, daten: dict) -> dict:
+        return self.anfrage("POST", pfad, daten)
+
+
+def _meldung(fehler: urllib.error.HTTPError) -> str:
+    """Die Fehlermeldung aus der Antwort des Servers, sonst der HTTP-Grund."""
+    try:
+        detail = json.loads(fehler.read()).get("detail")
+        if isinstance(detail, str):
+            return detail
+    except (ValueError, AttributeError, OSError):
+        pass
+    return str(fehler.reason)
 
 
 # --- Umwandlung von und nach JSON ------------------------------------------------

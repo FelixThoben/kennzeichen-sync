@@ -1,0 +1,8 @@
+# Von Briefcase erzeugt
+build/
+dist/
+logs/
+.briefcase/
+__pycache__/
+*.py[cod]
+.DS_Store

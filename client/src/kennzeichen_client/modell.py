@@ -18,6 +18,15 @@ class Sammlung:
 
 
 @dataclass(frozen=True)
+class Mitglied:
+    """Ein Mitglied einer Sammlung, für die Anzeige "erfasst von Anna"."""
+
+    id: str
+    anzeigename: str
+    ist_ersteller: bool = False
+
+
+@dataclass(frozen=True)
 class Erfassung:
     """Wer hat das Kennzeichen wann gesehen. Die Kennung vergibt das Gerät."""
 

@@ -3,10 +3,11 @@
 Die primäre Kopie der Daten: Die App arbeitet immer mit ihr, auch online.
 Sie enthält nur die Sammlungen, in denen der Nutzer Mitglied ist (FA-10).
 
-Fünf Tabellen:
+Sechs Tabellen:
 - sammlung, eintrag, erfassung: aufgebaut wie auf dem Server
+- mitglied:                     Namen der Mitglieder, nur für die Anzeige (Zwischenspeicher)
 - aenderungsprotokoll:          noch nicht übertragene Änderungen (Grundlage für Push, FA-13)
-- abgleich:                     eigene Nutzer-ID und Stand des letzten Abgleichs
+- abgleich:                     Anmeldung (Server, Nutzer-ID, Token) und Stand des letzten Abgleichs
 """
 
 import json
@@ -18,15 +19,16 @@ from pathlib import Path
 
 from itertools import groupby
 
-from kennzeichen_client.modell import Eintrag, Erfassung, Operation, Sammlung
+from kennzeichen_client.modell import Eintrag, Erfassung, Mitglied, Operation, Sammlung
 
 # Wird erhöht, wenn sich der Aufbau ändert. Eine ältere Datei wird neu angelegt;
 # das ist vertretbar, solange es keine echten Nutzerdaten gibt.
 # 1: erste/letzte Erfassung und Löschmarker im Eintrag
 # 2: Erfassungen mit eigener Kennung (OR-Set)
-SCHEMA_VERSION = 2
+# 3: Anmeldung (Server-Adresse, Token) und Namen der Mitglieder für die App
+SCHEMA_VERSION = 3
 
-ALTE_TABELLEN = ["aenderungsprotokoll", "erfassung", "eintrag", "sammlung", "abgleich"]
+ALTE_TABELLEN = ["aenderungsprotokoll", "mitglied", "erfassung", "eintrag", "sammlung", "abgleich"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sammlung (
@@ -75,11 +77,24 @@ CREATE TABLE IF NOT EXISTS aenderungsprotokoll (
     zeitpunkt   TEXT NOT NULL  -- Gerätezeit der Aktion
 );
 
+-- Namen der Mitglieder je Sammlung, damit die App "erfasst von Anna" statt einer
+-- UUID anzeigen kann. Wird nach dem Abgleich vom Server aktualisiert.
+CREATE TABLE IF NOT EXISTS mitglied (
+    sammlung_id   TEXT NOT NULL REFERENCES sammlung (id) ON DELETE CASCADE,
+    nutzer_id     TEXT NOT NULL,
+    anzeigename   TEXT NOT NULL,
+    ist_ersteller INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (sammlung_id, nutzer_id)
+);
+
 -- Genau eine Zeile: wer ist auf diesem Gerät angemeldet, wie weit ist der Abgleich.
+-- Die Datei liegt app-privat; iOS verschlüsselt sie über die Data Protection (NFA-05).
 CREATE TABLE IF NOT EXISTS abgleich (
-    id        INTEGER PRIMARY KEY CHECK (id = 1),
-    nutzer_id TEXT,
-    stand     TEXT
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    server_url TEXT,
+    nutzer_id  TEXT,
+    token      TEXT,
+    stand      TEXT
 );
 INSERT OR IGNORE INTO abgleich (id) VALUES (1);
 """
@@ -148,6 +163,48 @@ class LokaleDatenbank:
 
     def nutzer_setzen(self, nutzer_id: str) -> None:
         self.verbindung.execute("UPDATE abgleich SET nutzer_id = ? WHERE id = 1", (nutzer_id,))
+
+    def anmelden(self, server_url: str, nutzer_id: str, token: str) -> None:
+        """Nach der Registrierung: Server, Nutzer und Token merken."""
+        self.verbindung.execute(
+            "UPDATE abgleich SET server_url = ?, nutzer_id = ?, token = ? WHERE id = 1",
+            (server_url, nutzer_id, token),
+        )
+
+    def server_url(self) -> str | None:
+        return self.verbindung.execute("SELECT server_url FROM abgleich WHERE id = 1").fetchone()[0]
+
+    def server_url_setzen(self, server_url: str) -> None:
+        """Z. B. wenn sich die IP des Rechners mit dem Server geändert hat."""
+        self.verbindung.execute("UPDATE abgleich SET server_url = ? WHERE id = 1", (server_url,))
+
+    def token(self) -> str | None:
+        return self.verbindung.execute("SELECT token FROM abgleich WHERE id = 1").fetchone()[0]
+
+    # --- Namen der Mitglieder (nur Anzeige) ----------------------------------------
+
+    def mitglieder_speichern(self, sammlung_id: str, mitglieder: list[Mitglied]) -> None:
+        """Ersetzt die gespeicherten Mitglieder einer Sammlung."""
+        with self.transaktion():
+            self.verbindung.execute("DELETE FROM mitglied WHERE sammlung_id = ?", (sammlung_id,))
+            self.verbindung.executemany(
+                "INSERT INTO mitglied (sammlung_id, nutzer_id, anzeigename, ist_ersteller) VALUES (?, ?, ?, ?)",
+                [(sammlung_id, m.id, m.anzeigename, int(m.ist_ersteller)) for m in mitglieder],
+            )
+
+    def mitglieder(self, sammlung_id: str) -> list[Mitglied]:
+        zeilen = self.verbindung.execute(
+            """
+            SELECT nutzer_id, anzeigename, ist_ersteller FROM mitglied
+            WHERE sammlung_id = ? ORDER BY ist_ersteller DESC, anzeigename
+            """,
+            (sammlung_id,),
+        ).fetchall()
+        return [Mitglied(i, n, bool(e)) for i, n, e in zeilen]
+
+    def namen(self) -> dict[str, str]:
+        """Nutzer-ID -> Anzeigename über alle Sammlungen."""
+        return dict(self.verbindung.execute("SELECT nutzer_id, anzeigename FROM mitglied"))
 
     # --- Stand des letzten Abgleichs ---------------------------------------------
 
@@ -335,6 +392,10 @@ class LokaleDatenbank:
                       None if ids is None else tuple(json.loads(ids)))
             for op_id, art, s_id, zeit, kz, krit, bez, ids in zeilen
         ]
+
+    def protokoll_entfernen_fuer_sammlung(self, sammlung_id: str) -> None:
+        """Ausstehende Operationen einer Sammlung verwerfen (Austritt, Sammlung gelöscht)."""
+        self.verbindung.execute("DELETE FROM aenderungsprotokoll WHERE sammlung_id = ?", (sammlung_id,))
 
     def protokoll_entfernen(self, op_id: str) -> None:
         """Eine Operation aus dem Protokoll nehmen, wenn der Server geantwortet hat."""

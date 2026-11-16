@@ -326,19 +326,26 @@ def http_server():
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     class Spiegel(BaseHTTPRequestHandler):
-        def do_POST(self):
-            laenge = int(self.headers["Content-Length"])
-            daten = json.loads(self.rfile.read(laenge))
-            if self.headers["Authorization"] != "Bearer geheim":
-                self.send_response(401)
-                self.end_headers()
-                return
-            antwort = json.dumps({"pfad": self.path, "daten": daten}).encode()
-            self.send_response(200)
+        def _antworten(self, code, inhalt=None):
+            antwort = b"" if inhalt is None else json.dumps(inhalt).encode()
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(antwort)))
             self.end_headers()
             self.wfile.write(antwort)
+
+        def _bearbeiten(self):
+            laenge = int(self.headers.get("Content-Length") or 0)
+            daten = json.loads(self.rfile.read(laenge)) if laenge else None
+            if self.path == "/offen":                           # ohne Anmeldung
+                return self._antworten(201, {"token": self.headers.get("Authorization")})
+            if self.headers.get("Authorization") != "Bearer geheim":
+                return self._antworten(401, {"detail": "Nicht angemeldet"})
+            if self.command == "DELETE":
+                return self._antworten(204)
+            self._antworten(200, {"methode": self.command, "pfad": self.path, "daten": daten})
+
+        do_GET = do_POST = do_DELETE = _bearbeiten
 
         def log_message(self, *args):
             pass  # keine Ausgabe im Testlauf
@@ -352,7 +359,18 @@ def http_server():
 def test_verbindung_schickt_json_mit_token(http_server):
     antwort = sync.Verbindung(http_server + "/", "geheim").post("/sync/pull", {"seit": None})
 
-    assert antwort == {"pfad": "/sync/pull", "daten": {"seit": None}}
+    assert antwort == {"methode": "POST", "pfad": "/sync/pull", "daten": {"seit": None}}
+
+
+def test_verbindung_get_und_delete(http_server):
+    v = sync.Verbindung(http_server, "geheim")
+
+    assert v.anfrage("GET", "/sammlungen") == {"methode": "GET", "pfad": "/sammlungen", "daten": None}
+    assert v.anfrage("DELETE", "/sammlungen/1") is None          # 204 ohne Inhalt
+
+
+def test_verbindung_ohne_token(http_server):
+    assert sync.Verbindung(http_server, None).anfrage("POST", "/offen", {}) == {"token": None}
 
 
 def test_verbindung_ungueltiges_token(http_server):
@@ -360,6 +378,7 @@ def test_verbindung_ungueltiges_token(http_server):
         sync.Verbindung(http_server, "falsch").post("/sync/pull", {})
 
     assert fehler.value.status == 401
+    assert fehler.value.meldung == "Nicht angemeldet"            # Text des Servers
 
 
 def test_verbindung_server_nicht_erreichbar():

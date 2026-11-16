@@ -1,0 +1,385 @@
+"""Abläufe der App mit toga_dummy (ohne Bildschirm). Der Server wird ersetzt."""
+
+import asyncio
+
+import pytest
+
+from kennzeichen_app import app as app_modul
+from kennzeichen_app.app import KennzeichenApp
+from kennzeichen_client import verwaltung
+from kennzeichen_client.sync import Abgleich, PullBericht, PushBericht, VerbindungsFehler
+
+ANNA = "00000000-0000-0000-0000-00000000000a"
+
+
+def neue_app():
+    return KennzeichenApp(formal_name="Kennzeichen", app_id="de.felixthoben.kennzeichen-app")
+
+
+def texte_der_ansicht(app):
+    """Alle Texte (Labels, Knöpfe) der Ansicht, auch in verschachtelten Zeilen."""
+    def alle(widget):
+        yield widget
+        for kind in getattr(widget, "children", []):
+            yield from alle(kind)
+    return [w.text for w in alle(app.main_window.content) if hasattr(w, "text")]
+
+
+@pytest.fixture
+def angemeldet(heimat):
+    """Eine App, auf der Anna schon registriert ist."""
+    app = neue_app()
+    app.db.anmelden("http://server", ANNA, "geheim")
+    app.startseite_zeigen()
+    return app
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """Ersetzt den Abgleich; aufrufe zählt mit, fehler lässt ihn scheitern."""
+    zustand = {"aufrufe": 0, "fehler": None}
+
+    def abgleichen(db):
+        zustand["aufrufe"] += 1
+        if zustand["fehler"]:
+            raise zustand["fehler"]
+        db.stand_setzen(db.stand())   # schreibt: klappt nur mit eigener Verbindung im Thread
+        return Abgleich(PushBericht(db.anzahl_ausstehend()), PullBericht(False, 0))
+
+    monkeypatch.setattr(app_modul, "abgleichen_und_namen", abgleichen)
+    return zustand
+
+
+def test_ohne_anmeldung_erscheint_die_registrierung(heimat):
+    app = neue_app()
+
+    assert "Willkommen" in texte_der_ansicht(app)
+
+
+def test_registrieren_ohne_angaben(heimat):
+    app = neue_app()
+
+    asyncio.run(app.registrieren(None))
+
+    assert app.anmeldung_meldung.text.startswith("Bitte Server")
+
+
+def test_registrieren_fuehrt_zur_startseite(heimat, server, monkeypatch):
+    def registrieren(db, url, name):
+        db.anmelden(url, ANNA, "geheim")
+        return ANNA
+
+    monkeypatch.setattr(verwaltung, "registrieren", registrieren)
+    app = neue_app()
+    app.server_eingabe.value, app.name_eingabe.value = "http://server", "Anna"
+
+    asyncio.run(app.registrieren(None))
+
+    assert "Meine Sammlungen" in texte_der_ansicht(app)
+    assert server["aufrufe"] == 1                       # gleich danach abgeglichen
+    assert neue_app().db.token() == "geheim"            # übersteht einen Neustart
+
+
+def test_erfassen_ohne_passende_sammlung(angemeldet):
+    angemeldet.erfassen_eingabe.value = "D AB 1"
+
+    angemeldet.erfassen(None)
+
+    assert "Keine passende eigene Sammlung" in angemeldet.meldung.text   # FA-08
+
+
+def test_sammlung_anlegen_und_erfassen(angemeldet):
+    angemeldet.neue_sammlung_zeigen()
+    angemeldet.kriterium_eingabe.value, angemeldet.bezeichnung_eingabe.value = "ab", "Familie"
+    angemeldet.sammlung_anlegen(None)
+
+    angemeldet.erfassen_eingabe.value = "d-ab 1"
+    angemeldet.erfassen(None)
+    angemeldet.erfassen_eingabe.value = "D AB 1"
+    angemeldet.erfassen(None)
+
+    assert angemeldet.meldung.text == "D AB 1: schon von dir erfasst in Familie"
+    (zeile,) = angemeldet.sammlungen_liste.data
+    assert (zeile.title, zeile.subtitle) == ("Familie", "Kriterium AB · 1 Kennzeichen")
+    assert angemeldet.status.text.startswith("2 Änderungen ausstehend")  # FA-13
+
+
+def test_ungueltige_sammlung(angemeldet):
+    angemeldet.neue_sammlung_zeigen()
+    angemeldet.kriterium_eingabe.value, angemeldet.bezeichnung_eingabe.value = "ABC", "x"
+
+    angemeldet.sammlung_anlegen(None)
+
+    assert "Kriterium" in angemeldet.neu_meldung.text
+
+
+def test_abgleichen(angemeldet, server):
+    asyncio.run(angemeldet.abgleichen(None))
+
+    assert server["aufrufe"] == 1
+    assert angemeldet.meldung.text.startswith("Abgeglichen")
+    assert angemeldet.abgleichen_knopf.enabled
+
+
+def test_abgleichen_ohne_netz(angemeldet, server):
+    server["fehler"] = VerbindungsFehler("kein Netz")
+
+    asyncio.run(angemeldet.abgleichen(None))
+
+    assert "nicht erreichbar" in angemeldet.meldung.text
+    assert angemeldet.status.text.endswith("offline")
+    assert angemeldet.abgleichen_knopf.enabled
+
+
+# --- Sammlung, Mitglieder, Profil (16.11.) ---------------------------------------
+
+from types import SimpleNamespace  # noqa: E402
+
+from kennzeichen_app import texte  # noqa: E402
+from kennzeichen_client import aktionen  # noqa: E402
+from kennzeichen_client.modell import Mitglied, Sammlung  # noqa: E402
+
+BEN = "00000000-0000-0000-0000-00000000000b"
+FAMILIE = Sammlung("10000000-0000-0000-0000-000000000001", "AB", "Familie", ANNA)
+UNI = Sammlung("10000000-0000-0000-0000-000000000002", "AB", "Uni", ANNA)
+VON_BEN = Sammlung("10000000-0000-0000-0000-000000000003", "XY", "Bens Liste", BEN)
+
+
+@pytest.fixture
+def mit_sammlungen(angemeldet):
+    """Familie und Uni (beide Kriterium AB, schon auf dem Server) mit zwei Kennzeichen."""
+    for s in (FAMILIE, UNI, VON_BEN):
+        angemeldet.db.sammlung_speichern(s)   # direkt gespeichert = wie nach einem Pull
+    aktionen.erfassen(angemeldet.db, "D AB 1")
+    aktionen.erfassen(angemeldet.db, "D AB 22")
+    angemeldet.startseite_zeigen()
+    return angemeldet
+
+
+@pytest.fixture
+def verwaltung_fake(monkeypatch):
+    """Ersetzt die Server-Aufrufe aus verwaltung. aufrufe protokolliert sie,
+    fehler lässt sie scheitern. Laufen wie echt im Hintergrund-Thread."""
+    zustand = {"aufrufe": [], "fehler": None}
+
+    def ersatz(name, wirkung=None):
+        def funktion(db, verbindung, *args):
+            zustand["aufrufe"].append((name, *args))
+            if zustand["fehler"]:
+                raise zustand["fehler"]
+            if wirkung:
+                wirkung(db, *args)
+        monkeypatch.setattr(verwaltung, name, funktion)
+
+    def mitglieder(db, sammlung_id):
+        erstellt_von = next(s.erstellt_von for s in db.sammlungen() if s.id == sammlung_id)
+        db.mitglieder_speichern(sammlung_id, [Mitglied(ANNA, "Anna", erstellt_von == ANNA),
+                                              Mitglied(BEN, "Ben", erstellt_von == BEN)])
+
+    ersatz("mitglieder", mitglieder)
+    ersatz("einladen")
+    ersatz("mitglied_entfernen")
+    ersatz("austreten", verwaltung._lokal_entfernen)
+    ersatz("sammlung_loeschen", verwaltung._lokal_entfernen)
+    return zustand
+
+
+def zeilen(liste):
+    return [(z.title, z.subtitle) for z in liste.data]
+
+
+def antworten(app, *werte):
+    """Vorbereitete Antworten auf Rückfragen (OK = True, Abbrechen = False)."""
+    app.main_window._impl.dialog_responses["ConfirmDialog"] = list(werte)
+
+
+def test_sammlung_waehlen_zeigt_eintraege(mit_sammlungen):
+    app = mit_sammlungen
+    familie = next(z for z in app.sammlungen_liste.data if z.title == "Familie")
+
+    app.sammlung_gewaehlt(SimpleNamespace(selection=familie))
+
+    assert app.titel.text == "Familie"
+    assert app.untertitel.text == "Kriterium AB · 2 Kennzeichen"
+    assert [t for t, _ in zeilen(app.eintraege_liste)] == ["D AB 1", "D AB 22"]
+    assert all(u.startswith("von dir am ") for _, u in zeilen(app.eintraege_liste))
+
+
+def test_suche_filtert(mit_sammlungen):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+
+    app.suche.value = "ab 22"
+    app.sammlung_aktualisieren()
+    assert [t for t, _ in zeilen(app.eintraege_liste)] == ["D AB 22"]
+
+    app.suche.value = "XY"
+    app.sammlung_aktualisieren()
+    assert app.leer.text == "Kein Kennzeichen passt zur Suche."
+
+
+def test_loeschen_wirkt_nur_in_dieser_sammlung(mit_sammlungen):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+    zeile = app.eintraege_liste.data[0]
+
+    app.eintrag_loeschen(app.eintraege_liste, row=zeile)
+
+    assert app.meldung.text == "D AB 1 gelöscht (nur in Familie)."
+    assert [t for t, _ in zeilen(app.eintraege_liste)] == ["D AB 22"]
+    assert [e.kennzeichen for e in app.db.eintraege(UNI.id)] == ["D AB 1", "D AB 22"]   # FA-09
+    assert app.db.ausstehende_operationen()[-1].art == "loeschen"                        # geht beim Abgleich raus
+
+
+def test_leere_sammlung(angemeldet):
+    angemeldet.db.sammlung_speichern(FAMILIE)
+
+    angemeldet.sammlung_zeigen(FAMILIE.id)
+
+    assert angemeldet.leer.text == "Noch keine Kennzeichen in dieser Sammlung."
+
+
+def test_sammlung_beim_abgleich_entfernt(mit_sammlungen, server, monkeypatch):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+
+    def abgleichen(db):   # z. B. vom Ersteller gelöscht
+        db.sammlung_entfernen(FAMILIE.id)
+        return Abgleich(PushBericht(), PullBericht(False, 0, sammlungen_weg=[FAMILIE.id]))
+
+    monkeypatch.setattr(app_modul, "abgleichen_und_namen", abgleichen)
+    asyncio.run(app.abgleichen(app.eintraege_liste))
+
+    assert "Meine Sammlungen" in texte_der_ansicht(app)
+    assert app.meldung.text == texte.NICHT_MEHR_VERFUEGBAR
+
+
+def test_mitglieder_als_ersteller(mit_sammlungen, verwaltung_fake):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+
+    asyncio.run(app.mitglieder_zeigen(None))
+
+    assert app.titel.text == "Mitglieder: Familie"
+    assert zeilen(app.mitglieder_liste) == [("Anna (du)", "Ersteller"), ("Ben", "Mitglied")]
+    assert app.mitglieder_liste.on_primary_action._raw is not None      # Wischen = Entfernen
+    assert "Sammlung löschen" in texte_der_ansicht(app)
+
+
+def test_mitglieder_als_mitglied(mit_sammlungen, verwaltung_fake):
+    app = mit_sammlungen
+    app.sammlung_zeigen(VON_BEN.id)
+
+    asyncio.run(app.mitglieder_zeigen(None))
+
+    assert zeilen(app.mitglieder_liste) == [("Ben", "Ersteller"), ("Anna (du)", "Mitglied")]
+    assert app.mitglieder_liste.on_primary_action._raw is None          # nur der Ersteller entfernt
+    assert "Austreten" in texte_der_ansicht(app)
+
+
+def test_einladen(mit_sammlungen, verwaltung_fake):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+    asyncio.run(app.mitglieder_zeigen(None))
+
+    app.einladen_eingabe.value = "keine-id"
+    asyncio.run(app.einladen(None))
+    assert app.meldung.text.startswith("Das ist keine Nutzer-ID")
+
+    app.einladen_eingabe.value = f"  {BEN.upper()} "
+    asyncio.run(app.einladen(None))
+    assert ("einladen", FAMILIE.id, BEN) in verwaltung_fake["aufrufe"]   # Normalform
+    assert app.meldung.text.startswith("Eingeladen")
+    assert app.einladen_eingabe.value == ""
+
+
+def test_offline_angelegte_sammlung_erst_abgleichen(angemeldet, verwaltung_fake):
+    sammlung = aktionen.sammlung_anlegen(angemeldet.db, "CD", "Neu")
+    angemeldet.sammlung_zeigen(sammlung.id)
+
+    asyncio.run(angemeldet.mitglieder_zeigen(None))
+    angemeldet.einladen_eingabe.value = BEN
+    asyncio.run(angemeldet.einladen(None))
+
+    assert angemeldet.meldung.text == texte.NOCH_NICHT_ABGEGLICHEN
+    assert verwaltung_fake["aufrufe"] == []                              # kein Server-Aufruf
+
+
+def test_mitglied_entfernen_mit_rueckfrage(mit_sammlungen, verwaltung_fake):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+    asyncio.run(app.mitglieder_zeigen(None))
+    ben = app.mitglieder_liste.data[1]
+    antworten(app, False, True)
+
+    asyncio.run(app.mitglied_entfernen(app.mitglieder_liste, row=ben))   # Abbrechen
+    assert ("mitglied_entfernen", FAMILIE.id, BEN) not in verwaltung_fake["aufrufe"]
+
+    asyncio.run(app.mitglied_entfernen(app.mitglieder_liste, row=ben))   # OK
+    assert ("mitglied_entfernen", FAMILIE.id, BEN) in verwaltung_fake["aufrufe"]
+    assert app.meldung.text.startswith("Ben entfernt")
+
+
+def test_ersteller_kann_sich_nicht_entfernen(mit_sammlungen, verwaltung_fake):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+    asyncio.run(app.mitglieder_zeigen(None))
+
+    asyncio.run(app.mitglied_entfernen(app.mitglieder_liste, row=app.mitglieder_liste.data[0]))
+
+    assert app.meldung.text.startswith("Als Ersteller")
+
+
+def test_austreten_entfernt_sammlung_vom_geraet(mit_sammlungen, verwaltung_fake):
+    app = mit_sammlungen
+    aktionen.erfassen(app.db, "D XY 5")
+    app.sammlung_zeigen(VON_BEN.id)
+    asyncio.run(app.mitglieder_zeigen(None))
+    antworten(app, True)
+
+    asyncio.run(app.austreten(None))
+
+    assert "Meine Sammlungen" in texte_der_ansicht(app)
+    assert app.meldung.text == "Ausgetreten."
+    assert VON_BEN.id not in [s.id for s in app.db.sammlungen()]
+    assert app.db.eintraege(VON_BEN.id) == []                            # NFA-03
+    assert all(op.sammlung_id != VON_BEN.id for op in app.db.ausstehende_operationen())
+
+
+def test_sammlung_loeschen(mit_sammlungen, verwaltung_fake):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+    asyncio.run(app.mitglieder_zeigen(None))
+    antworten(app, True)
+
+    asyncio.run(app.sammlung_loeschen(None))
+
+    assert app.meldung.text == "Sammlung gelöscht."
+    assert [s.bezeichnung for s in app.db.sammlungen()] == ["Uni", "Bens Liste"]
+
+
+def test_verwaltung_ohne_netz(mit_sammlungen, verwaltung_fake):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+    verwaltung_fake["fehler"] = VerbindungsFehler("kein Netz")
+
+    asyncio.run(app.mitglieder_zeigen(None))
+    app.einladen_eingabe.value = BEN
+    asyncio.run(app.einladen(None))
+
+    assert "nicht erreichbar" in app.meldung.text
+    assert app.einladen_eingabe.value == BEN                              # Eingabe bleibt stehen
+
+
+def test_profil(angemeldet):
+    angemeldet.profil_zeigen()
+    assert angemeldet.id_feld.value == ANNA
+
+    angemeldet.server_feld.value = "192.168.0.5"
+    angemeldet.server_speichern(None)
+    assert angemeldet.profil_meldung.text.startswith("Bitte eine Adresse")
+    assert angemeldet.db.server_url() == "http://server"
+
+    angemeldet.server_feld.value = " http://192.168.0.5:8000/ "
+    angemeldet.server_speichern(None)
+    assert neue_app().db.server_url() == "http://192.168.0.5:8000"       # übersteht einen Neustart

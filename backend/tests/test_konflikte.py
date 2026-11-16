@@ -19,23 +19,11 @@ from app import eintraege as server_eintraege
 from kennzeichen_client import aktionen, sync
 from kennzeichen_client.lokale_db import LokaleDatenbank
 
+from api_verbindung import ApiVerbindung
+
 
 def vor(**dauer):
     return datetime.now(timezone.utc) - timedelta(**dauer)
-
-
-class ApiVerbindung:
-    """Steht anstelle von sync.Verbindung und schickt die Anfragen an den TestClient."""
-
-    def __init__(self, client, token):
-        self.client = client
-        self.token = token
-
-    def post(self, pfad, daten):
-        antwort = self.client.post(pfad, json=daten, headers={"Authorization": f"Bearer {self.token}"})
-        if antwort.status_code != 200:
-            raise sync.ServerFehler(antwort.status_code, antwort.text)
-        return antwort.json()
 
 
 class Geraet:

@@ -1,0 +1,50 @@
+# Briefcase-Projekt der iOS-App. Vorlage: Machbarkeitstest (~/Developer/ios-test),
+# erzeugt mit Briefcase 0.4.7.
+[tool.briefcase]
+project_name = "kennzeichen"
+bundle = "de.felixthoben"
+version = "0.1.0"
+url = "https://felixthoben.de/kennzeichen"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+author = "Felix Thoben"
+author_email = "felixthoben@gmail.com"
+
+[tool.briefcase.app.kennzeichen_app]
+formal_name = "Kennzeichen"
+description = "Kfz-Kennzeichen gemeinsam sammeln, auch offline (Prototyp der Bachelorarbeit)"
+long_description = """Prototyp: Sammlungen mit getrennten Daten, Erfassen ohne Netz,
+Abgleich mit dem Server."""
+sources = [
+    "src/kennzeichen_app",
+]
+test_sources = [
+    "tests",
+]
+
+requires = [
+    # Das Client-Paket aus dem Nachbarordner, als Wheel gebaut:
+    #   uv build --wheel --directory ../client
+    # Nach Änderungen am Client neu bauen und "briefcase run iOS -r" bzw.
+    # "briefcase dev -r" ausführen.
+    "kennzeichen-client",
+]
+requirement_installer_args = ["--find-links", "../client/dist"]
+test_requires = [
+    "pytest",
+    "toga-dummy~=0.5.0",
+]
+
+[tool.briefcase.app.kennzeichen_app.macOS]
+universal_build = true
+requires = [
+    "toga-cocoa~=0.5.0",
+    "std-nslog~=2.0.0",
+]
+
+[tool.briefcase.app.kennzeichen_app.iOS]
+requires = [
+    "toga-iOS~=0.5.0",
+]
+# Text für die iOS-Abfrage "Geräte im lokalen Netzwerk finden" (ab iOS 14 Pflicht).
+info."NSLocalNetworkUsageDescription" = "Die App gleicht Kennzeichen mit dem Sync-Server im WLAN ab."

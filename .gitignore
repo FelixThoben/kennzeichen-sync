@@ -5,3 +5,6 @@ __pycache__/
 
 # Lokale Hilfsskripte und Notizen, nicht Teil der Abgabe
 utils/
+
+# Gebaute Pakete (z. B. Wheel des Client-Pakets für die App)
+dist/
