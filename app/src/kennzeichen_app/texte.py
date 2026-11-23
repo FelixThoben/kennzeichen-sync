@@ -4,9 +4,10 @@ So lässt sich die Darstellung mit pytest prüfen, ohne Toga zu starten. Die
 Oberfläche (app.py) ruft nur diese Funktionen auf.
 
 Hinweise aus dem iOS-Test: keine Emojis (erscheinen als "?"), lange Texte
-selbst mit Zeilenumbrüchen versehen.
+selbst umbrechen (umbrechen), denn ein Label bricht auf iOS nicht von allein um.
 """
 
+import textwrap
 from datetime import datetime
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -16,6 +17,17 @@ from kennzeichen_client.kennzeichen import UngueltigesKennzeichen
 from kennzeichen_client.modell import Eintrag, Mitglied, Sammlung
 from kennzeichen_client.sync import Abgleich, ServerFehler, VerbindungsFehler
 from kennzeichen_client.zuordnung import KeinePassendeSammlung
+
+
+# Zeichen je Zeile, die auch auf einem schmalen iPhone (SE, 375 pt breit) neben
+# den Rändern Platz haben; ausprobiert auf dem iPhone 17 Pro.
+BREITE = 40
+
+
+def umbrechen(text: str, breite: int = BREITE) -> str:
+    """Text auf Zeilen von höchstens breite Zeichen verteilen. Vorhandene
+    Zeilenumbrüche bleiben als Absätze erhalten."""
+    return "\n".join(textwrap.fill(absatz, breite) if absatz else "" for absatz in text.split("\n"))
 
 
 def zeit(zeitpunkt: datetime | None) -> str:
@@ -160,9 +172,9 @@ def fehler(f: Exception) -> str:
         return "Server nicht erreichbar.\nWLAN und Server-Adresse prüfen."
     if isinstance(f, ServerFehler):
         if f.status == 401:
-            return "Anmeldung ungültig.\nBitte neu registrieren."
+            return "Anmeldung ungültig (Server kennt das Gerät nicht).\nIm Profil abmelden und neu registrieren."
         if f.status == 404:
-            return "Nicht gefunden. Ist die Sammlung schon abgeglichen,\nund stimmt die Nutzer-ID?"
+            return "Nicht gefunden. Ist die Sammlung schon abgeglichen, und stimmt die Nutzer-ID?"
         if f.status == 403:
             return "Nur der Ersteller der Sammlung darf das."
         if f.status == 409:
@@ -175,3 +187,18 @@ def fehler(f: Exception) -> str:
 
 NOCH_NICHT_ABGEGLICHEN = "Die Sammlung ist noch nicht auf dem Server.\nBitte zuerst abgleichen."
 NICHT_MEHR_VERFUEGBAR = "Die Sammlung ist auf diesem Gerät nicht mehr vorhanden."
+
+
+# --- Automatischer Abgleich ---------------------------------------------------------
+
+def wichtig(abgleich: Abgleich) -> bool:
+    """Soll sich der automatische Abgleich melden? Nur, wenn der Nutzer etwas
+    wissen muss: abgelehnte Änderungen, neue oder weggefallene Sammlungen."""
+    return bool(abgleich.push.abgelehnt or abgleich.pull.sammlungen_neu or abgleich.pull.sammlungen_weg)
+
+
+def veraendert(abgleich: Abgleich) -> bool:
+    """Hat der Abgleich etwas auf dem Gerät verändert, sodass die Ansicht neu
+    gefüllt werden muss?"""
+    return bool(abgleich.push.angenommen or abgleich.pull.eintraege or abgleich.pull.aufgeraeumt
+                or wichtig(abgleich))

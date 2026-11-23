@@ -16,6 +16,11 @@ def neue_app():
     return KennzeichenApp(formal_name="Kennzeichen", app_id="de.felixthoben.kennzeichen-app")
 
 
+def einzeilig(text):
+    """Text ohne die Zeilenumbrüche, die die App für die Anzeige einfügt."""
+    return " ".join(text.split())
+
+
 def texte_der_ansicht(app):
     """Alle Texte (Labels, Knöpfe) der Ansicht, auch in verschachtelten Zeilen."""
     def alle(widget):
@@ -236,7 +241,7 @@ def test_leere_sammlung(angemeldet):
 
     angemeldet.sammlung_zeigen(FAMILIE.id)
 
-    assert angemeldet.leer.text == "Noch keine Kennzeichen in dieser Sammlung."
+    assert einzeilig(angemeldet.leer.text) == "Noch keine Kennzeichen in dieser Sammlung."
 
 
 def test_sammlung_beim_abgleich_entfernt(mit_sammlungen, server, monkeypatch):
@@ -251,7 +256,7 @@ def test_sammlung_beim_abgleich_entfernt(mit_sammlungen, server, monkeypatch):
     asyncio.run(app.abgleichen(app.eintraege_liste))
 
     assert "Meine Sammlungen" in texte_der_ansicht(app)
-    assert app.meldung.text == texte.NICHT_MEHR_VERFUEGBAR
+    assert einzeilig(app.meldung.text) == einzeilig(texte.NICHT_MEHR_VERFUEGBAR)
 
 
 def test_mitglieder_als_ersteller(mit_sammlungen, verwaltung_fake):
@@ -301,7 +306,7 @@ def test_offline_angelegte_sammlung_erst_abgleichen(angemeldet, verwaltung_fake)
     angemeldet.einladen_eingabe.value = BEN
     asyncio.run(angemeldet.einladen(None))
 
-    assert angemeldet.meldung.text == texte.NOCH_NICHT_ABGEGLICHEN
+    assert einzeilig(angemeldet.meldung.text) == einzeilig(texte.NOCH_NICHT_ABGEGLICHEN)
     assert verwaltung_fake["aufrufe"] == []                              # kein Server-Aufruf
 
 
@@ -383,3 +388,218 @@ def test_profil(angemeldet):
     angemeldet.server_feld.value = " http://192.168.0.5:8000/ "
     angemeldet.server_speichern(None)
     assert neue_app().db.server_url() == "http://192.168.0.5:8000"       # übersteht einen Neustart
+
+
+# --- Automatischer Abgleich (17.11.) ----------------------------------------------
+
+async def bis(bedingung, zeitlimit=2.0):
+    """Wartet, bis bedingung() zutrifft (höchstens zeitlimit Sekunden)."""
+    for _ in range(int(zeitlimit / 0.01)):
+        if bedingung():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("Bedingung nicht erreicht")
+
+
+def im_hintergrund_laufen_lassen(app, ablauf):
+    """Startet die Abgleich-Schleife der App, führt ablauf() aus und beendet sie."""
+    async def szenario():
+        schleife = asyncio.create_task(app.hintergrund_abgleich())
+        try:
+            await ablauf()
+        finally:
+            schleife.cancel()
+    asyncio.run(szenario())
+
+
+@pytest.fixture
+def takt(monkeypatch):
+    """Kurze Zeiten statt 60 s / 1 s, damit die Tests schnell laufen."""
+    def setzen(alle, buendeln=0):
+        monkeypatch.setattr(app_modul, "ABGLEICH_ALLE", alle)
+        monkeypatch.setattr(app_modul, "BUENDELN", buendeln)
+    return setzen
+
+
+def test_abgleich_direkt_beim_start(angemeldet, server, takt):
+    takt(alle=60)
+
+    async def ablauf():
+        await bis(lambda: server["aufrufe"] == 1)
+
+    im_hintergrund_laufen_lassen(angemeldet, ablauf)
+
+
+def test_ohne_anmeldung_kein_abgleich(heimat, server, takt):
+    takt(alle=0.02)
+    app = neue_app()
+
+    async def ablauf():
+        await asyncio.sleep(0.1)
+
+    im_hintergrund_laufen_lassen(app, ablauf)
+    assert server["aufrufe"] == 0
+
+
+def test_aenderung_stoesst_abgleich_an(mit_sammlungen, server, takt):
+    takt(alle=60)    # ohne Anstoß käme der nächste Abgleich erst in einer Minute
+    app = mit_sammlungen
+
+    async def ablauf():
+        await bis(lambda: server["aufrufe"] == 1)
+        app.erfassen_eingabe.value = "D AB 333"
+        app.erfassen(None)
+        await bis(lambda: server["aufrufe"] == 2)
+
+    im_hintergrund_laufen_lassen(app, ablauf)
+
+
+def test_loeschen_stoesst_abgleich_an(mit_sammlungen, server, takt):
+    takt(alle=60)
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+
+    async def ablauf():
+        await bis(lambda: server["aufrufe"] == 1)
+        app.eintrag_loeschen(app.eintraege_liste, row=app.eintraege_liste.data[0])
+        await bis(lambda: server["aufrufe"] == 2)
+
+    im_hintergrund_laufen_lassen(app, ablauf)
+
+
+def test_regelmaessig_ohne_aenderung(angemeldet, server, takt):
+    takt(alle=0.02)   # steht für 60 s
+
+    async def ablauf():
+        await bis(lambda: server["aufrufe"] >= 3)
+
+    im_hintergrund_laufen_lassen(angemeldet, ablauf)
+
+
+def test_mehrere_aenderungen_werden_gebuendelt(mit_sammlungen, server, takt):
+    takt(alle=60, buendeln=0.2)
+    app = mit_sammlungen
+
+    async def ablauf():
+        await bis(lambda: server["aufrufe"] == 1)
+        for kennzeichen in ("D AB 7", "D AB 8", "D AB 9"):   # kurz nacheinander
+            app.erfassen_eingabe.value = kennzeichen
+            app.erfassen(None)
+            await asyncio.sleep(0.03)
+        await bis(lambda: server["aufrufe"] == 2)
+        await asyncio.sleep(0.3)
+        assert server["aufrufe"] == 2          # ein Abgleich für alle drei
+
+    im_hintergrund_laufen_lassen(app, ablauf)
+
+
+def test_automatisch_offline_ist_leise(mit_sammlungen, server):
+    app = mit_sammlungen
+    app.erfassen_eingabe.value = "D AB 4"
+    app.erfassen(None)
+    server["fehler"] = VerbindungsFehler("kein Netz")
+
+    asyncio.run(app.abgleichen(None, automatisch=True))
+
+    assert app.meldung.text == "D AB 4: erfasst in Familie, Uni"   # Rückmeldung bleibt stehen
+    assert app.status.text.endswith("offline")
+
+
+def test_automatisch_meldet_abgelehnte(mit_sammlungen, monkeypatch):
+    app = mit_sammlungen
+    op = app.db.ausstehende_operationen()[0]
+    monkeypatch.setattr(app_modul, "abgleichen_und_namen",
+                        lambda db: Abgleich(PushBericht(0, [(op, "kein_zugriff")]), PullBericht(False, 0)))
+
+    asyncio.run(app.abgleichen(None, automatisch=True))
+
+    assert "abgelehnt (kein Zugriff mehr auf die Sammlung)" in einzeilig(app.meldung.text)
+
+
+def test_automatisch_ohne_neues_laesst_liste_stehen(mit_sammlungen, monkeypatch):
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+    liste_vorher = app.eintraege_liste.data
+    monkeypatch.setattr(app_modul, "abgleichen_und_namen",
+                        lambda db: Abgleich(PushBericht(0), PullBericht(False, 0)))
+
+    asyncio.run(app.abgleichen(None, automatisch=True))
+
+    assert app.eintraege_liste.data is liste_vorher             # nicht neu befüllt
+
+
+# --- Fehlerfälle (17.11.) ------------------------------------------------------------
+
+from kennzeichen_client.sync import ServerFehler  # noqa: E402
+from kennzeichen_client.zuordnung import KeinePassendeSammlung  # noqa: E402
+
+
+def test_automatisch_meldet_ungueltige_anmeldung(angemeldet, server):
+    server["fehler"] = ServerFehler(401, "Ungültiges Token")
+
+    asyncio.run(angemeldet.abgleichen(None, automatisch=True))
+
+    assert "abmelden und neu registrieren" in angemeldet.meldung.text   # anders als offline: nicht leise
+    assert not angemeldet.offline
+
+
+def test_abmelden_setzt_geraet_zurueck(mit_sammlungen):
+    app = mit_sammlungen
+    app.profil_zeigen()
+    antworten(app, False, True)
+
+    asyncio.run(app.abmelden(None))                 # Abbrechen
+    assert app.db.token() == "geheim"
+
+    asyncio.run(app.abmelden(None))                 # OK
+    assert "Willkommen" in texte_der_ansicht(app)
+    assert app.db.token() is None and app.db.sammlungen() == []
+    assert neue_app().db.sammlungen() == []         # auch nach Neustart weg
+
+
+def test_abmelden_nennt_verlorene_aenderungen(mit_sammlungen):
+    app = mit_sammlungen
+    app.profil_zeigen()
+    fragen = []
+
+    async def bestaetigen(titel, frage):
+        fragen.append(frage)
+        return False
+
+    app.bestaetigen = bestaetigen
+    asyncio.run(app.abmelden(None))
+
+    assert "4 noch nicht übertragene Änderung(en) gehen verloren" in fragen[0]
+    assert app.db.anzahl_ausstehend() == 4          # Abbrechen: nichts gelöscht
+
+
+def test_abmelden_nicht_waehrend_abgleich(mit_sammlungen):
+    app = mit_sammlungen
+    app.profil_zeigen()
+    antworten(app, True)
+    app.gleicht_ab = True
+
+    asyncio.run(app.abmelden(None))
+
+    assert app.profil_meldung.text.startswith("Gerade läuft ein Abgleich")
+    assert app.db.token() == "geheim"
+
+
+def test_server_speichern_stoesst_abgleich_an(angemeldet):
+    angemeldet.profil_zeigen()
+    angemeldet.server_feld.value = "http://192.168.0.5:8000"
+
+    angemeldet.server_speichern(None)
+
+    assert angemeldet.anlass.is_set()
+
+
+def test_lange_texte_werden_umgebrochen(angemeldet):
+    """Befund auf dem iPhone: Labels brechen auf iOS nicht von allein um."""
+    angemeldet.profil_zeigen()
+    hinweis = next(t for t in texte_der_ansicht(angemeldet) if t.startswith("Deine Nutzer-ID"))
+    assert max(len(zeile) for zeile in hinweis.split("\n")) <= texte.BREITE
+
+    angemeldet.startseite_zeigen()
+    angemeldet.meldung.text = texte.fehler(KeinePassendeSammlung())
+    assert all(len(zeile) <= texte.BREITE for zeile in angemeldet.meldung.text.split("\n"))

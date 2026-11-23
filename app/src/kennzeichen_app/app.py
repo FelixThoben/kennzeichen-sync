@@ -9,6 +9,12 @@ Eine Ansicht wird gezeigt, indem der Inhalt des Hauptfensters ersetzt wird.
 Jede Ansicht hinterlegt in self.aktualisieren, wie sie sich nach einem Abgleich
 neu füllt.
 
+Abgleich (Abschnitt 4.3.2) automatisch im Hintergrund: beim Start, kurz nach
+jeder Änderung auf dem Gerät, wenn die App wieder in den Vordergrund kommt, und
+sonst alle 60 Sekunden (hintergrund_abgleich). Ohne Verbindung scheitert er
+still; die Statuszeile zeigt dann "offline", und der nächste Versuch folgt von
+selbst. Per Knopf oder Herunterziehen lässt er sich zusätzlich sofort starten.
+
 Netzwerkaufrufe blockieren und laufen deshalb mit asyncio.to_thread in einem
 Hintergrund-Thread. Eine SQLite-Verbindung darf nur in dem Thread benutzt
 werden, der sie geöffnet hat; der Hintergrund-Thread öffnet deshalb seine
@@ -18,7 +24,7 @@ eigene Verbindung zur selben Datei (im_hintergrund).
 import asyncio
 
 import toga
-from toga.style.pack import COLUMN, ROW, Pack
+from toga.style.pack import CENTER, COLUMN, ROW, Pack
 
 from kennzeichen_app import texte
 from kennzeichen_client import aktionen, sync, verwaltung
@@ -27,10 +33,14 @@ from kennzeichen_client.lokale_db import LokaleDatenbank
 # Rand: oben, rechts, unten, links. Seitlich und unten mehr Platz, weil die
 # Ecken des iPhone-Displays abgerundet sind und unten der Home-Balken liegt.
 ABSTAND = Pack(direction=COLUMN, margin=(12, 24, 28, 24), gap=8)
-ZEILE = Pack(direction=ROW, gap=6)
+ZEILE = Pack(direction=ROW, gap=6, align_items=CENTER)   # Knopf und Text auf einer Höhe
 UEBERSCHRIFT = Pack(font_weight="bold", font_size=16)
 UEBERSCHRIFT_BREIT = Pack(font_weight="bold", font_size=16, flex=1)
 BREIT = Pack(flex=1)
+
+ABGLEICH_ALLE = 60   # Sekunden zwischen zwei automatischen Abgleichen
+BUENDELN = 1         # Sekunden Wartezeit nach einer Änderung, damit mehrere
+                     # schnell hintereinander erfasste Kennzeichen zusammen gehen
 
 
 def abgleichen_und_namen(db: LokaleDatenbank) -> sync.Abgleich:
@@ -59,6 +69,27 @@ def rot_markieren(liste: toga.DetailedList, *namen: str) -> None:
         destruktiv.update(namen)
 
 
+class Text(toga.Label):
+    """Label, das lange Texte selbst umbricht.
+
+    Toga legt ein Label auf iOS einzeilig an; ein zu langer Text läuft über den
+    Bildschirmrand hinaus (Befund auf dem iPhone, 16.11.). Text bricht deshalb
+    beim Setzen um, auch bei Meldungen, die erst später zugewiesen werden.
+    """
+
+    def __init__(self, text: str = "", breite: int = texte.BREITE, **kwargs):
+        self.breite = breite
+        super().__init__(text, **kwargs)
+
+    @property
+    def text(self) -> str:
+        return toga.Label.text.fget(self)
+
+    @text.setter
+    def text(self, wert) -> None:
+        toga.Label.text.fset(self, texte.umbrechen(str(wert or ""), self.breite))
+
+
 class KennzeichenApp(toga.App):
     def startup(self):
         # Briefcase liefert je Plattform einen beschreibbaren Datenordner; auf iOS
@@ -69,13 +100,50 @@ class KennzeichenApp(toga.App):
         self.offline = False
         self.gleicht_ab = False
         self.aktualisieren = lambda: None
+        self.anlass = asyncio.Event()       # gesetzt = bald abgleichen
+        self.meldung = Text("")       # Platzhalter, bis eine Ansicht eigene setzt
+        self.status = Text("")
 
-        self.main_window = toga.MainWindow(title=self.formal_name)
+        # Kommt die App wieder in den Vordergrund, gleich abgleichen.
+        self.main_window = toga.MainWindow(
+            title=self.formal_name, on_gain_focus=lambda fenster, **kw: self.anstossen()
+        )
         if self.db.token():
             self.startseite_zeigen()
         else:
             self.anmeldung_zeigen()
         self.main_window.show()
+
+    # --- Automatischer Abgleich ---------------------------------------------------
+
+    async def on_running(self):
+        """Startet, sobald die Ereignisschleife der App läuft."""
+        await self.hintergrund_abgleich()
+
+    async def hintergrund_abgleich(self):
+        """Endlosschleife: abgleichen, dann auf den nächsten Anlass warten."""
+        while True:
+            try:
+                if self.db.token():          # erst nach der Registrierung
+                    await self.abgleichen(None, automatisch=True)
+            except Exception as f:           # die Schleife darf nie enden
+                print(f"Automatischer Abgleich: {f!r}")
+            await self.auf_anlass_warten()
+
+    async def auf_anlass_warten(self):
+        """Wartet höchstens ABGLEICH_ALLE Sekunden, bei einer Änderung kürzer."""
+        try:
+            await asyncio.wait_for(self.anlass.wait(), timeout=ABGLEICH_ALLE)
+        except TimeoutError:
+            pass
+        else:
+            await asyncio.sleep(BUENDELN)
+        self.anlass.clear()
+
+    def anstossen(self):
+        """Nach einer Änderung auf dem Gerät: bald abgleichen. Ist gerade ein
+        Abgleich unterwegs, folgt direkt danach ein weiterer."""
+        self.anlass.set()
 
     # --- Hilfen ------------------------------------------------------------------
 
@@ -114,7 +182,7 @@ class KennzeichenApp(toga.App):
 
     def kopfzeile(self, titel: str, zurueck) -> toga.Box:
         """Zurück-Knopf und Überschrift einer Unteransicht."""
-        self.titel = toga.Label(titel, style=UEBERSCHRIFT_BREIT)
+        self.titel = Text(titel, breite=26, style=UEBERSCHRIFT_BREIT)   # neben dem Zurück-Knopf
         return toga.Box(style=ZEILE, children=[toga.Button("Zurück", on_press=lambda w: zurueck()), self.titel])
 
     # --- Anmeldung ---------------------------------------------------------------
@@ -122,11 +190,11 @@ class KennzeichenApp(toga.App):
     def anmeldung_zeigen(self):
         self.server_eingabe = toga.TextInput(placeholder="Server, z. B. http://192.168.0.10:8000")
         self.name_eingabe = toga.TextInput(placeholder="Anzeigename (für andere Mitglieder sichtbar)")
-        self.anmeldung_meldung = toga.Label("")
+        self.anmeldung_meldung = Text("")
         self.registrieren_knopf = toga.Button("Registrieren", on_press=self.registrieren)
         self.ansicht(
-            toga.Label("Willkommen", style=UEBERSCHRIFT),
-            toga.Label("Einmalig registrieren. Gespeichert werden nur\nder Anzeigename und ein Zugangsschlüssel."),
+            Text("Willkommen", style=UEBERSCHRIFT),
+            Text("Einmalig registrieren. Gespeichert werden nur der Anzeigename und ein Zugangsschlüssel."),
             self.server_eingabe,
             self.name_eingabe,
             self.registrieren_knopf,
@@ -156,21 +224,21 @@ class KennzeichenApp(toga.App):
         self.erfassen_eingabe = toga.TextInput(
             placeholder="Kennzeichen, z. B. D AB 1234", on_confirm=self.erfassen, style=BREIT
         )
-        self.meldung = toga.Label("")
+        self.meldung = Text("")
         # toga.Table gibt es auf iOS nicht; DetailedList ist die native Liste.
         # Herunterziehen startet einen Abgleich.
         self.sammlungen_liste = toga.DetailedList(
             on_select=self.sammlung_gewaehlt, on_refresh=self.abgleichen, style=BREIT
         )
         self.abgleichen_knopf = toga.Button("Abgleichen", on_press=self.abgleichen, style=BREIT)
-        self.status = toga.Label("")
+        self.status = Text("")
         self.ansicht(
             toga.Box(style=ZEILE, children=[
                 self.erfassen_eingabe, toga.Button("Erfassen", on_press=self.erfassen)
             ]),
             self.meldung,
             toga.Box(style=ZEILE, children=[
-                toga.Label("Meine Sammlungen", style=UEBERSCHRIFT_BREIT),
+                Text("Meine Sammlungen", style=UEBERSCHRIFT_BREIT),
                 toga.Button("Profil", on_press=lambda w: self.profil_zeigen()),
             ]),
             self.sammlungen_liste,
@@ -205,10 +273,17 @@ class KennzeichenApp(toga.App):
         self.meldung.text = texte.erfasst_meldung(ergebnisse[0].eintrag.kennzeichen, ergebnisse, sammlungen)
         self.erfassen_eingabe.value = ""
         self.startseite_aktualisieren()
+        self.anstossen()
 
-    async def abgleichen(self, widget):
-        """Abgleich per Knopf oder Herunterziehen; danach füllt sich die gerade
-        sichtbare Ansicht neu (self.aktualisieren)."""
+    async def abgleichen(self, widget, automatisch: bool = False):
+        """Abgleich per Knopf, Herunterziehen oder automatisch; danach füllt sich
+        die gerade sichtbare Ansicht neu (self.aktualisieren).
+
+        Der automatische Abgleich ist leise: Er meldet sich nur, wenn etwas
+        Wichtiges passiert ist (abgelehnte Änderungen, Sammlungen dazu oder weg,
+        Fehler außer fehlender Verbindung). So überschreibt er z. B. nicht die
+        Rückmeldung zum gerade erfassten Kennzeichen.
+        """
         if self.gleicht_ab:
             return
         self.gleicht_ab = True
@@ -216,19 +291,29 @@ class KennzeichenApp(toga.App):
         if knopf is not None:
             knopf.enabled = False
         self.status.text = "Gleiche ab ..."
+        ergebnis = None
         try:
             ergebnis = await self.im_hintergrund(abgleichen_und_namen)
         except Exception as f:
             self.offline = isinstance(f, sync.VerbindungsFehler)
-            self.meldung.text = texte.fehler(f)
+            if not (automatisch and self.offline):
+                self.meldung.text = texte.fehler(f)
         else:
             self.offline = False
-            self.meldung.text = texte.abgleich_meldung(ergebnis)
+            if not automatisch:
+                self.meldung.text = texte.abgleich_meldung(ergebnis)
+            elif texte.wichtig(ergebnis):
+                self.meldung.text = texte.abgleich_meldung(ergebnis)
         finally:
             self.gleicht_ab = False
             if knopf is not None:
                 knopf.enabled = True
-        self.aktualisieren()
+        if automatisch and (ergebnis is None or not texte.veraendert(ergebnis)):
+            # Nichts Neues: nur die Statuszeile, die Liste bleibt, wie sie ist
+            # (kein Springen der Liste beim Lesen).
+            self.status_aktualisieren()
+        else:
+            self.aktualisieren()
 
     def sammlung_gewaehlt(self, widget):
         zeile = widget.selection
@@ -240,10 +325,10 @@ class KennzeichenApp(toga.App):
     def neue_sammlung_zeigen(self):
         self.kriterium_eingabe = toga.TextInput(placeholder="Kriterium, 1-2 Buchstaben, z. B. AB")
         self.bezeichnung_eingabe = toga.TextInput(placeholder="Bezeichnung, z. B. Familie")
-        self.neu_meldung = toga.Label("")
+        self.neu_meldung = Text("")
         self.ansicht(
-            toga.Label("Neue Sammlung", style=UEBERSCHRIFT),
-            toga.Label("Gesammelt werden Kennzeichen, deren mittlerer Teil\ndem Kriterium entspricht."),
+            Text("Neue Sammlung", style=UEBERSCHRIFT),
+            Text("Gesammelt werden Kennzeichen, deren mittlerer Teil dem Kriterium entspricht."),
             self.kriterium_eingabe,
             self.bezeichnung_eingabe,
             toga.Box(style=ZEILE, children=[
@@ -260,22 +345,23 @@ class KennzeichenApp(toga.App):
             self.neu_meldung.text = texte.fehler(f)
             return
         self.startseite_zeigen()
+        self.anstossen()
 
     # --- Sammlung: Einträge, Suche, Löschen ------------------------------------------
 
     def sammlung_zeigen(self, sammlung_id: str):
         self.sammlung_id = sammlung_id
         self.suche = toga.TextInput(placeholder="Suchen, z. B. AB 12", on_change=lambda w: self.sammlung_aktualisieren())
-        self.untertitel = toga.Label("")
+        self.untertitel = Text("")
         # Nach links wischen -> Löschen (FA-09); Herunterziehen -> Abgleich.
         self.eintraege_liste = toga.DetailedList(
             primary_action="Löschen", on_primary_action=self.eintrag_loeschen,
             on_refresh=self.abgleichen, style=BREIT,
         )
         rot_markieren(self.eintraege_liste, "Löschen")
-        self.leer = toga.Label("")
-        self.meldung = toga.Label("")
-        self.status = toga.Label("")
+        self.leer = Text("")
+        self.meldung = Text("")
+        self.status = Text("")
         self.ansicht(
             self.kopfzeile("", self.startseite_zeigen),
             self.untertitel,
@@ -314,6 +400,7 @@ class KennzeichenApp(toga.App):
             self.meldung.text = texte.fehler(f)
         else:
             self.meldung.text = texte.geloescht_meldung(row.kennzeichen, sammlung)
+            self.anstossen()
         self.sammlung_aktualisieren()
 
     # --- Mitglieder: einladen, entfernen, austreten, löschen -----------------------------
@@ -330,7 +417,7 @@ class KennzeichenApp(toga.App):
         )
         rot_markieren(self.mitglieder_liste, "Entfernen")
         self.einladen_eingabe = toga.TextInput(placeholder="Nutzer-ID der Person (aus ihrem Profil)", style=BREIT)
-        self.meldung = toga.Label("")
+        self.meldung = Text("")
         if self.ist_ersteller:
             ende = toga.Button("Sammlung löschen", on_press=self.sammlung_loeschen)
         else:
@@ -338,7 +425,7 @@ class KennzeichenApp(toga.App):
         self.ansicht(
             self.kopfzeile(f"Mitglieder: {sammlung.bezeichnung}", lambda: self.sammlung_zeigen(self.sammlung_id)),
             self.mitglieder_liste,
-            toga.Label("Einladen (die Person ist sofort Mitglied):"),
+            Text("Einladen (die Person ist sofort Mitglied):"),
             toga.Box(style=ZEILE, children=[
                 self.einladen_eingabe, toga.Button("Einladen", on_press=self.einladen)
             ]),
@@ -380,12 +467,12 @@ class KennzeichenApp(toga.App):
             self.meldung.text = texte.fehler(f)
             return
         self.einladen_eingabe.value = ""
-        self.meldung.text = "Eingeladen. Die Person sieht die Sammlung\nnach ihrem nächsten Abgleich."
+        self.meldung.text = "Eingeladen. Die Person sieht die Sammlung nach ihrem nächsten Abgleich."
         self.mitglieder_aktualisieren()
 
     async def mitglied_entfernen(self, widget, row, **kwargs):
         if row.nutzer_id == self.db.nutzer_id():
-            self.meldung.text = "Als Ersteller kannst du nicht austreten,\nnur die Sammlung löschen."
+            self.meldung.text = "Als Ersteller kannst du nicht austreten, nur die Sammlung löschen."
             return
         if not await self.bestaetigen("Mitglied entfernen", f"{row.title} aus der Sammlung entfernen?"):
             return
@@ -427,16 +514,18 @@ class KennzeichenApp(toga.App):
         # kopieren (ein schreibgeschütztes einzeiliges Feld dagegen nicht).
         self.id_feld = toga.MultilineTextInput(value=self.db.nutzer_id(), readonly=True, style=Pack(height=56))
         self.server_feld = toga.TextInput(value=self.db.server_url(), style=BREIT)
-        self.profil_meldung = toga.Label("")
+        self.profil_meldung = Text("")
         self.ansicht(
             self.kopfzeile("Profil", self.startseite_zeigen),
-            toga.Label("Deine Nutzer-ID. Wer dich einladen will, braucht sie.\nLange drücken, um sie zu kopieren."),
+            Text("Deine Nutzer-ID. Wer dich einladen will, braucht sie. Lange drücken, um sie zu kopieren."),
             self.id_feld,
-            toga.Label("Server-Adresse:"),
+            Text("Server-Adresse:"),
             toga.Box(style=ZEILE, children=[
                 self.server_feld, toga.Button("Speichern", on_press=self.server_speichern)
             ]),
             self.profil_meldung,
+            toga.Box(style=Pack(flex=1)),   # schiebt den Knopf nach unten
+            toga.Button("Abmelden und Gerät zurücksetzen", on_press=self.abmelden),
         )
 
     def server_speichern(self, widget):
@@ -447,6 +536,30 @@ class KennzeichenApp(toga.App):
         self.db.server_url_setzen(url)
         self.server_feld.value = url
         self.profil_meldung.text = "Gespeichert. Gilt ab dem nächsten Abgleich."
+        self.anstossen()
+
+    async def abmelden(self, widget):
+        """Lokale Datenbank löschen und neu registrieren, z. B. wenn der Server
+        das Token nicht mehr kennt (401) oder das Gerät weitergegeben wird.
+
+        Auf dem Server bleibt alles erhalten; nur dieses Gerät vergisst den
+        Nutzer, seine Sammlungen und nicht übertragene Änderungen.
+        """
+        frage = "Alle Daten dieser App werden vom Gerät gelöscht."
+        ausstehend = self.db.anzahl_ausstehend()
+        if ausstehend:
+            frage += f"\n{ausstehend} noch nicht übertragene Änderung(en) gehen verloren."
+        if not await self.bestaetigen("Abmelden", frage):
+            return
+        if self.gleicht_ab:   # der Hintergrund-Thread hat die Datei gerade offen
+            self.profil_meldung.text = "Gerade läuft ein Abgleich.\nBitte gleich noch einmal versuchen."
+            return
+        self.db.schliessen()
+        for pfad in (self.db_pfad, self.db_pfad.with_name(self.db_pfad.name + "-journal")):
+            pfad.unlink(missing_ok=True)
+        self.db = LokaleDatenbank(self.db_pfad)
+        self.offline = False
+        self.anmeldung_zeigen()
 
 
 def main():

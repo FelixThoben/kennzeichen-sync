@@ -101,3 +101,11 @@ def test_server_url():
 
 def test_geloescht_meldung():
     assert texte.geloescht_meldung("D AB 1", FAMILIE) == "D AB 1 gelöscht (nur in Familie)."
+
+
+def test_umbrechen():
+    text = texte.umbrechen("Deine Nutzer-ID. Wer dich einladen will, braucht sie. Lange drücken.", 20)
+    assert all(len(z) <= 20 for z in text.split("\n"))
+    assert " ".join(text.split()) == "Deine Nutzer-ID. Wer dich einladen will, braucht sie. Lange drücken."
+    assert texte.umbrechen("Erster Absatz.\nZweiter.", 40) == "Erster Absatz.\nZweiter."   # Absätze bleiben
+    assert texte.umbrechen("") == ""
