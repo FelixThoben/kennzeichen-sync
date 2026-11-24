@@ -43,6 +43,35 @@ def test_registrieren_speichert_anmeldung(geraet):
     assert verbindung.anfrage("GET", "/ich")["anzeigename"] == "Anna"   # Token funktioniert
 
 
+def test_anmelden_mit_schluessel_auf_neuem_geraet(client, tmp_path, familie):
+    """Nach dem Abmelden (oder auf einem zweiten Gerät): Mit dem Zugangsschlüssel
+    ist man wieder derselbe Nutzer, und der erste Abgleich holt alle Daten."""
+    s, (anna_db, anna), _ = familie
+    aktionen.erfassen(anna_db, "D AB 1")
+    sync.abgleichen(anna_db, anna)
+    neu = LokaleDatenbank(tmp_path / "neu.sqlite")
+
+    nutzer_id = verwaltung.anmelden(neu, "http://testserver", anna_db.token(),
+                                    verbindung=ApiVerbindung(client, anna_db.token()))
+    bericht = sync.abgleichen(neu, ApiVerbindung(client, neu.token()))
+
+    assert nutzer_id == anna_db.nutzer_id()
+    assert bericht.pull.vollstaendig
+    assert [e.kennzeichen for e in neu.eintraege(s)] == ["D AB 1"]
+    neu.schliessen()
+
+
+def test_anmelden_mit_falschem_schluessel(client, tmp_path):
+    db = LokaleDatenbank(tmp_path / "neu.sqlite")
+
+    with pytest.raises(ServerFehler) as fehler:
+        verwaltung.anmelden(db, "http://testserver", "falsch", verbindung=ApiVerbindung(client, "falsch"))
+
+    assert fehler.value.status == 401
+    assert db.token() is None and db.nutzer_id() is None    # nichts gespeichert
+    db.schliessen()
+
+
 def test_einladen_und_namen(familie):
     s, (anna_db, anna), (ben_db, ben) = familie
 

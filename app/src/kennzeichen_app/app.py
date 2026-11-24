@@ -26,7 +26,7 @@ import asyncio
 import toga
 from toga.style.pack import CENTER, COLUMN, ROW, Pack
 
-from kennzeichen_app import texte
+from kennzeichen_app import schutz, texte
 from kennzeichen_client import aktionen, sync, verwaltung
 from kennzeichen_client.lokale_db import LokaleDatenbank
 
@@ -93,9 +93,10 @@ class Text(toga.Label):
 class KennzeichenApp(toga.App):
     def startup(self):
         # Briefcase liefert je Plattform einen beschreibbaren Datenordner; auf iOS
-        # liegt er app-privat in der Sandbox und übersteht Neustarts (NFA-05).
-        self.paths.data.mkdir(parents=True, exist_ok=True)
-        self.db_pfad = self.paths.data / "kennzeichen.sqlite"
+        # liegt er app-privat in der Sandbox und übersteht Neustarts. Die Datenbank
+        # kommt dort in einen Unterordner ohne Backup und mit der strengsten
+        # Schutzklasse (schutz.py, NFA-05/06).
+        self.db_pfad = schutz.datenbank_pfad(self.paths.data)
         self.db = LokaleDatenbank(self.db_pfad)
         self.offline = False
         self.gleicht_ab = False
@@ -190,16 +191,39 @@ class KennzeichenApp(toga.App):
     def anmeldung_zeigen(self):
         self.server_eingabe = toga.TextInput(placeholder="Server, z. B. http://192.168.0.10:8000")
         self.name_eingabe = toga.TextInput(placeholder="Anzeigename (für andere Mitglieder sichtbar)")
+        self.schluessel_eingabe = toga.TextInput(placeholder="Zugangsschlüssel aus dem Profil")
         self.anmeldung_meldung = Text("")
         self.registrieren_knopf = toga.Button("Registrieren", on_press=self.registrieren)
+        self.anmelden_knopf = toga.Button("Mit Schlüssel anmelden", on_press=self.anmelden)
         self.ansicht(
             Text("Willkommen", style=UEBERSCHRIFT),
             Text("Einmalig registrieren. Gespeichert werden nur der Anzeigename und ein Zugangsschlüssel."),
             self.server_eingabe,
             self.name_eingabe,
             self.registrieren_knopf,
+            Text("Schon ein Konto, z. B. nach dem Abmelden oder auf einem zweiten Gerät?"),
+            self.schluessel_eingabe,
+            self.anmelden_knopf,
             self.anmeldung_meldung,
         )
+
+    async def anmelden(self, widget):
+        """Mit dem Zugangsschlüssel eines bestehenden Kontos anmelden."""
+        server = texte.server_url(self.server_eingabe.value)
+        schluessel = self.schluessel_eingabe.value.strip()
+        if not server or not schluessel:
+            self.anmeldung_meldung.text = "Bitte Server (mit http://) und Zugangsschlüssel angeben."
+            return
+        self.anmelden_knopf.enabled = False
+        self.anmeldung_meldung.text = "Melde an ..."
+        try:
+            await self.im_hintergrund(verwaltung.anmelden, server, schluessel)
+        except Exception as f:
+            self.anmeldung_meldung.text = texte.anmelde_fehler(f)
+            self.anmelden_knopf.enabled = True
+            return
+        self.startseite_zeigen()
+        await self.abgleichen(None)   # erster Abgleich ohne Stand: holt alle Daten
 
     async def registrieren(self, widget):
         server = texte.server_url(self.server_eingabe.value)
@@ -422,14 +446,16 @@ class KennzeichenApp(toga.App):
             ende = toga.Button("Sammlung löschen", on_press=self.sammlung_loeschen)
         else:
             ende = toga.Button("Austreten", on_press=self.austreten)
+        # Einladen steht oben: Toga schiebt Inhalte auf iOS nicht über die
+        # Tastatur, ein Eingabefeld unten wäre beim Tippen verdeckt (Befund B1).
         self.ansicht(
             self.kopfzeile(f"Mitglieder: {sammlung.bezeichnung}", lambda: self.sammlung_zeigen(self.sammlung_id)),
-            self.mitglieder_liste,
             Text("Einladen (die Person ist sofort Mitglied):"),
             toga.Box(style=ZEILE, children=[
                 self.einladen_eingabe, toga.Button("Einladen", on_press=self.einladen)
             ]),
             self.meldung,
+            self.mitglieder_liste,
             ende,
             aktualisieren=self.mitglieder_aktualisieren,
         )
@@ -515,6 +541,13 @@ class KennzeichenApp(toga.App):
         self.id_feld = toga.MultilineTextInput(value=self.db.nutzer_id(), readonly=True, style=Pack(height=56))
         self.server_feld = toga.TextInput(value=self.db.server_url(), style=BREIT)
         self.profil_meldung = Text("")
+        # Auf dem iPhone sichtbar machen, ob Backup-Ausschluss und Schutzklasse
+        # tatsächlich gesetzt sind (Test T20/T21); außerhalb von iOS leer.
+        self.schutz_hinweis = Text(schutz.schutzstatus(self.db_pfad) or "")
+        # Der Zugangsschlüssel ist erst nach einem Tippen zu sehen (Blick über die Schulter).
+        self.schluessel_bereich = toga.Box(style=Pack(direction=COLUMN, gap=8), children=[
+            toga.Button("Zugangsschlüssel anzeigen", on_press=self.schluessel_zeigen)
+        ])
         self.ansicht(
             self.kopfzeile("Profil", self.startseite_zeigen),
             Text("Deine Nutzer-ID. Wer dich einladen will, braucht sie. Lange drücken, um sie zu kopieren."),
@@ -524,9 +557,19 @@ class KennzeichenApp(toga.App):
                 self.server_feld, toga.Button("Speichern", on_press=self.server_speichern)
             ]),
             self.profil_meldung,
+            self.schutz_hinweis,
+            self.schluessel_bereich,
             toga.Box(style=Pack(flex=1)),   # schiebt den Knopf nach unten
             toga.Button("Abmelden und Gerät zurücksetzen", on_press=self.abmelden),
         )
+
+    def schluessel_zeigen(self, widget):
+        """Zugangsschlüssel anzeigen: Damit meldet man sich nach dem Abmelden oder
+        auf einem zweiten Gerät wieder an. Er wird nur auf dem Gerät gespeichert,
+        der Server kennt nur seinen Hashwert."""
+        self.schluessel_feld = toga.MultilineTextInput(value=self.db.token(), readonly=True, style=Pack(height=56))
+        self.schluessel_bereich.clear()
+        self.schluessel_bereich.add(Text(texte.SCHLUESSEL_HINWEIS), self.schluessel_feld)
 
     def server_speichern(self, widget):
         url = texte.server_url(self.server_feld.value)
@@ -539,13 +582,14 @@ class KennzeichenApp(toga.App):
         self.anstossen()
 
     async def abmelden(self, widget):
-        """Lokale Datenbank löschen und neu registrieren, z. B. wenn der Server
-        das Token nicht mehr kennt (401) oder das Gerät weitergegeben wird.
+        """Lokale Datenbank löschen und zur Anmeldung zurück, z. B. wenn der Server
+        das Token nicht mehr kennt (401) oder das Gerät weitergegeben wird. Mit
+        dem Zugangsschlüssel kommt man danach wieder in dasselbe Konto.
 
         Auf dem Server bleibt alles erhalten; nur dieses Gerät vergisst den
         Nutzer, seine Sammlungen und nicht übertragene Änderungen.
         """
-        frage = "Alle Daten dieser App werden vom Gerät gelöscht."
+        frage = "Alle Daten dieser App werden vom Gerät gelöscht. Wieder anmelden kannst du dich nur mit deinem Zugangsschlüssel aus dem Profil."
         ausstehend = self.db.anzahl_ausstehend()
         if ausstehend:
             frage += f"\n{ausstehend} noch nicht übertragene Änderung(en) gehen verloren."

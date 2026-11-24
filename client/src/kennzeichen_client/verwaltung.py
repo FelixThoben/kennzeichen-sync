@@ -1,5 +1,5 @@
-"""Aktionen, die eine Verbindung brauchen (Abschnitt 4.1.4): registrieren und
-Sammlungen verwalten.
+"""Aktionen, die eine Verbindung brauchen (Abschnitt 4.1.4): registrieren,
+anmelden und Sammlungen verwalten.
 
 Einladen, Entfernen, Austreten und Löschen verändern, wer auf eine Sammlung
 zugreifen darf. Sie laufen deshalb nicht über das Änderungsprotokoll, sondern
@@ -20,6 +20,20 @@ def registrieren(db: LokaleDatenbank, server_url: str, anzeigename: str, verbind
     verbindung = verbindung or Verbindung(server_url, token=None)
     antwort = verbindung.anfrage("POST", "/nutzer", {"anzeigename": anzeigename})
     db.anmelden(server_url, antwort["id"], antwort["token"])
+    return antwort["id"]
+
+
+def anmelden(db: LokaleDatenbank, server_url: str, schluessel: str, verbindung: Verbindung | None = None) -> str:
+    """Mit dem Zugangsschlüssel eines bestehenden Nutzers auf diesem Gerät anmelden,
+    z. B. nach dem Abmelden oder auf einem zweiten Gerät. Liefert die Nutzer-ID.
+
+    Der Server prüft den Schlüssel (GET /ich). Ist er unbekannt, antwortet er mit
+    401, und auf dem Gerät wird nichts gespeichert. Die Daten holt danach der
+    erste Abgleich: Ohne Stand ist es ein vollständiger Abgleich.
+    """
+    verbindung = verbindung or Verbindung(server_url, schluessel)
+    antwort = verbindung.anfrage("GET", "/ich")
+    db.anmelden(server_url, antwort["id"], schluessel)
     return antwort["id"]
 
 

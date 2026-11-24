@@ -109,3 +109,8 @@ def test_umbrechen():
     assert " ".join(text.split()) == "Deine Nutzer-ID. Wer dich einladen will, braucht sie. Lange drücken."
     assert texte.umbrechen("Erster Absatz.\nZweiter.", 40) == "Erster Absatz.\nZweiter."   # Absätze bleiben
     assert texte.umbrechen("") == ""
+
+
+def test_anmelde_fehler():
+    assert texte.anmelde_fehler(ServerFehler(401)).startswith("Zugangsschlüssel unbekannt")
+    assert texte.anmelde_fehler(VerbindungsFehler("x")) == texte.fehler(VerbindungsFehler("x"))

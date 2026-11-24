@@ -603,3 +603,82 @@ def test_lange_texte_werden_umgebrochen(angemeldet):
     angemeldet.startseite_zeigen()
     angemeldet.meldung.text = texte.fehler(KeinePassendeSammlung())
     assert all(len(zeile) <= texte.BREITE for zeile in angemeldet.meldung.text.split("\n"))
+
+
+def test_datenbank_im_geschuetzten_ordner(heimat):
+    app = neue_app()
+
+    assert app.db_pfad.parent.name == "daten"
+    assert app.db_pfad.exists()
+
+
+# --- Anmelden mit Zugangsschlüssel (23.11.) --------------------------------------------
+
+def test_schluessel_erst_nach_tippen_sichtbar(angemeldet):
+    angemeldet.profil_zeigen()
+    assert "geheim" not in [getattr(w, "value", None) for w in angemeldet.schluessel_bereich.children]
+
+    angemeldet.schluessel_zeigen(None)
+
+    assert angemeldet.schluessel_feld.value == "geheim"
+    assert angemeldet.schluessel_feld.readonly
+
+
+def test_anmelden_ohne_angaben(heimat):
+    app = neue_app()
+
+    asyncio.run(app.anmelden(None))
+
+    assert einzeilig(app.anmeldung_meldung.text).startswith("Bitte Server (mit http://) und Zugangsschlüssel")
+
+
+def test_anmelden_mit_unbekanntem_schluessel(heimat, monkeypatch):
+    def anmelden(db, url, schluessel):
+        raise ServerFehler(401, "Ungültiges Token")
+
+    monkeypatch.setattr(verwaltung, "anmelden", anmelden)
+    app = neue_app()
+    app.server_eingabe.value, app.schluessel_eingabe.value = "http://server", "falsch"
+
+    asyncio.run(app.anmelden(None))
+
+    assert einzeilig(app.anmeldung_meldung.text).startswith("Zugangsschlüssel unbekannt")
+    assert app.anmelden_knopf.enabled
+    assert "Willkommen" in texte_der_ansicht(app)
+
+
+def test_abmelden_und_mit_schluessel_zurueck(mit_sammlungen, server, monkeypatch):
+    """Abmelden löscht das Gerät; mit dem Schlüssel ist man wieder derselbe Nutzer."""
+    app = mit_sammlungen
+    app.profil_zeigen()
+    app.schluessel_zeigen(None)
+    schluessel = app.schluessel_feld.value
+    antworten(app, True)
+    asyncio.run(app.abmelden(None))
+    aufrufe = []
+
+    def anmelden(db, url, s):
+        aufrufe.append((url, s))
+        db.anmelden(url, ANNA, s)
+        return ANNA
+
+    monkeypatch.setattr(verwaltung, "anmelden", anmelden)
+    app.server_eingabe.value, app.schluessel_eingabe.value = "http://server/", f" {schluessel} "
+    asyncio.run(app.anmelden(None))
+
+    assert aufrufe == [("http://server", "geheim")]          # Adresse und Schlüssel bereinigt
+    assert app.db.nutzer_id() == ANNA
+    assert "Meine Sammlungen" in texte_der_ansicht(app)
+    assert server["aufrufe"] == 1                             # gleich abgeglichen (holt die Daten)
+
+
+def test_einladen_steht_ueber_der_liste(mit_sammlungen, verwaltung_fake):
+    """Befund B1: Die Tastatur verdeckt die untere Bildschirmhälfte, und Toga
+    schiebt Inhalte nicht nach oben. Das Eingabefeld muss deshalb oben stehen."""
+    app = mit_sammlungen
+    app.sammlung_zeigen(FAMILIE.id)
+    asyncio.run(app.mitglieder_zeigen(None))
+
+    kinder = app.main_window.content.children
+    zeile_einladen = next(i for i, w in enumerate(kinder) if app.einladen_eingabe in getattr(w, "children", []))
+    assert zeile_einladen < kinder.index(app.mitglieder_liste)

@@ -202,3 +202,18 @@ def veraendert(abgleich: Abgleich) -> bool:
     gefüllt werden muss?"""
     return bool(abgleich.push.angenommen or abgleich.pull.eintraege or abgleich.pull.aufgeraeumt
                 or wichtig(abgleich))
+
+
+# --- Anmeldung mit Zugangsschlüssel --------------------------------------------------
+
+SCHLUESSEL_HINWEIS = ("Mit diesem Schlüssel meldest du dich nach dem Abmelden oder auf einem zweiten Gerät "
+                      "wieder an. Wer ihn kennt, kann dein Konto nutzen: sicher aufbewahren, z. B. im "
+                      "Passwortmanager. Lange drücken, um ihn zu kopieren.")
+
+
+def anmelde_fehler(f: Exception) -> str:
+    """Fehler beim Anmelden mit Schlüssel. 401 heißt hier: Schlüssel unbekannt,
+    nicht wie sonst "Anmeldung auf dem Gerät ungültig"."""
+    if isinstance(f, ServerFehler) and f.status == 401:
+        return "Zugangsschlüssel unbekannt. Stimmen Schlüssel und Server-Adresse?"
+    return fehler(f)
