@@ -1,12 +1,14 @@
 """Einstiegspunkt der API. Starten mit: uv run uvicorn app.main:app --reload"""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 
+from app import aufraeumen
 from app.db import pool, transaktion
 from app.routen import nutzer, sammlungen, sync
 from app.sammlungen import (
@@ -21,7 +23,12 @@ from app.sammlungen import (
 async def lifespan(app: FastAPI):
     # Läuft einmal beim Start und einmal beim Beenden der API.
     pool.open()
+    # Löschmarker kurz nach dem Start und danach täglich aufräumen (NFA-03).
+    app.state.aufraeumen = asyncio.create_task(aufraeumen.regelmaessig())
     yield
+    app.state.aufraeumen.cancel()
+    with suppress(asyncio.CancelledError):
+        await app.state.aufraeumen
     pool.close()
 
 

@@ -353,6 +353,51 @@ def test_stand_vor_loeschgrenze_liefert_alles(pull, anna, annas_sammlung, db):
     assert kennzeichen(antwort) == ["D AB 1", "D AB 2"]
 
 
+def test_app_user_raeumt_regelmaessig_mit_fester_frist_auf(anna, annas_sammlung, db, app_db):
+    """Der Server räumt mit den Rechten von app_user auf, aber nur mit der festen
+    Frist von 30 Tagen (Migration 0008)."""
+    s, a = annas_sammlung, anna["id"]
+    erfassung_setzen(db, s, "D AB 10", a, entfernt=vor(days=40))  # alt -> weg
+    erfassung_setzen(db, s, "D AB 11", a, entfernt=vor(days=10))  # jung -> bleibt
+
+    entfernt = app_db.execute("SELECT loeschmarker_aufraeumen_regelmaessig()").fetchone()[0]
+    app_db.commit()
+
+    assert entfernt == 1
+    rest = {z[0] for z in db.execute("SELECT kennzeichen FROM eintrag")}
+    assert "D AB 10" not in rest and "D AB 11" in rest
+
+
+def test_server_raeumt_im_hintergrund_auf(client):
+    """Beim Start der API läuft die Aufräum-Schleife (NFA-03)."""
+    aufgabe = client.app.state.aufraeumen
+    assert not aufgabe.done()
+
+
+def test_aufraeumen_schleife_laeuft_trotz_fehler_weiter(monkeypatch):
+    import asyncio
+
+    from app import aufraeumen
+
+    aufrufe = []
+
+    def einmal():
+        aufrufe.append(1)
+        if len(aufrufe) == 1:
+            raise RuntimeError("Datenbank kurz weg")
+        return 0
+
+    monkeypatch.setattr(aufraeumen, "aufraeumen", einmal)
+
+    async def szenario():
+        schleife = asyncio.create_task(aufraeumen.regelmaessig(alle=0.01, zuerst_nach=0))
+        await asyncio.sleep(0.1)
+        schleife.cancel()
+
+    asyncio.run(szenario())
+    assert len(aufrufe) >= 3       # erster Aufruf scheitert, die Schleife läuft weiter
+
+
 def test_app_user_darf_nicht_aufraeumen(app_db):
     import psycopg
 

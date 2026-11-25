@@ -80,7 +80,13 @@ def client(testdatenbank):
     """
     from fastapi.testclient import TestClient
 
+    from app import aufraeumen
     from app.main import app
+
+    # Das tägliche Aufräumen soll während der Tests nicht von selbst laufen: Es
+    # könnte mit dem Leeren der Tabellen vor jedem Test kollidieren. Die Aufräum-
+    # Funktion und die Schleife haben eigene Tests (test_sync.py).
+    aufraeumen.ERSTER_LAUF_NACH = 10**9
 
     with TestClient(app) as c:
         yield c

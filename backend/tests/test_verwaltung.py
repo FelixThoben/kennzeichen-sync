@@ -111,6 +111,25 @@ def test_mitglied_entfernen(familie):
     assert [m.anzeigename for m in mitglieder] == ["Anna"]
 
 
+def test_beitraege_bleiben_nach_entfernen(familie):
+    """FA-05: Endet eine Mitgliedschaft, bleiben die Erfassungen der Person in
+    der Sammlung erhalten; sie selbst hat danach keinen Zugriff mehr."""
+    s, (anna_db, anna), (ben_db, ben) = familie
+    verwaltung.einladen(anna_db, anna, s, ben_db.nutzer_id())
+    sync.abgleichen(ben_db, ben)
+    aktionen.erfassen(ben_db, "D AB 7")
+    sync.abgleichen(ben_db, ben)
+
+    verwaltung.mitglied_entfernen(anna_db, anna, s, ben_db.nutzer_id())
+    sync.abgleichen(anna_db, anna)
+    sync.abgleichen(ben_db, ben)
+
+    eintrag = anna_db.eintrag_lesen(s, "D AB 7")
+    assert eintrag.sichtbar and eintrag.angezeigt.erfasst_von == ben_db.nutzer_id()
+    assert s not in [x.id for x in ben_db.sammlungen()]          # Ben sieht sie nicht mehr
+    assert ben_db.eintraege(s) == []                               # und hat lokal nichts mehr (NFA-03)
+
+
 def test_nur_ersteller_entfernt_andere(familie, geraet):
     s, (anna_db, anna), (ben_db, ben) = familie
     clara_db, clara = geraet("Clara")
