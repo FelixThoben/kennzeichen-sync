@@ -7,14 +7,14 @@ authors = [
 ]
 requires-python = ">=3.12"
 # Bewusst keine Abhängigkeiten mit kompiliertem Code (z. B. pydantic):
-# Das Paket muss auch in der iOS-App (BeeWare) laufen. Siehe notizen.md, 29.10.
+# Das Paket muss auch in der iOS-App (BeeWare) laufen.
 dependencies = []
 
 [dependency-groups]
 dev = ["pytest>=9.1.1"]
 
 # Anders als das Backend ist der Client ein installierbares Paket:
-# Die App bindet ihn später wie eine normale Abhängigkeit ein.
+# Die App bindet ihn wie eine normale Abhängigkeit ein.
 [build-system]
 requires = ["uv_build>=0.13.1,<0.14.0"]
 build-backend = "uv_build"

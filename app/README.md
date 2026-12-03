@@ -4,9 +4,11 @@ Oberfläche des Prototyps für iOS. Die Logik steckt im Client-Paket (`../client
 
 Ansichten: Anmeldung, Startseite (Erfassen, Sammlungen, Abgleich), Neue Sammlung,
 Sammlung (Einträge, Suche, Löschen per Wischen), Mitglieder (Einladen, Entfernen,
-Austreten, Löschen), Profil (eigene Nutzer-ID, Server-Adresse).
+Austreten, Löschen), Profil (eigene Nutzer-ID, Zugangsschlüssel, Server-Adresse, Abmelden).
 
 ```bash
+python3 -m venv .venv && .venv/bin/pip install briefcase   # einmalig: Briefcase installieren
+source .venv/bin/activate
 uv build --wheel --directory ../client     # Client-Paket als Wheel bauen
 briefcase dev --test                       # App-Tests (toga_dummy, ohne Bildschirm)
 briefcase create iOS                       # Xcode-Projekt einmalig erzeugen
